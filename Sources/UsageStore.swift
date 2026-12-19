@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-private enum OMP {
+enum OMP {
     enum Failure: String, Error {
         case missing = "OMP not installed"
         case launch = "Couldn't launch omp. Check that it can run."
@@ -44,14 +44,15 @@ private enum OMP {
         return executable
     }
 
-    static func fetch() -> Result<Snapshot, Failure> {
+    /// Runs `omp` with the given arguments and returns its stdout. Blocking: call off the main thread.
+    private static func run(_ arguments: [String], timeout: TimeInterval = 45) -> Result<Data, Failure> {
         let home = FileManager.default.homeDirectoryForCurrentUser
         var environment = ProcessInfo.processInfo.environment
         guard let executable = locate(home: home, environment: &environment) else { return .failure(.missing) }
 
         let process = Process()
         process.executableURL = executable
-        process.arguments = ["usage", "--json"]
+        process.arguments = arguments
         process.environment = environment
         process.currentDirectoryURL = home
         process.standardInput = FileHandle.nullDevice
@@ -61,49 +62,193 @@ private enum OMP {
         do { try process.run() } catch { return .failure(.launch) }
 
         let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: deadline)
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
         defer { deadline.cancel() }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationReason == .exit else { return .failure(.timeout) }
         guard process.terminationStatus == 0 else { return .failure(.failed) }
-        guard let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return .failure(.invalid) }
-        return .success(snapshot)
+        return .success(data)
+    }
+
+    static func fetch() -> Result<Snapshot, Failure> {
+        switch run(["usage", "--json"]) {
+        case .failure(let failure): return .failure(failure)
+        case .success(let data):
+            guard let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return .failure(.invalid) }
+            return .success(snapshot)
+        }
+    }
+
+    /// Raw JSON from `omp usage --history --days 30 --json`, or nil on any failure.
+    /// Blocking: call from a background task, never the main thread.
+    static func historyData() -> Data? {
+        try? run(["usage", "--history", "--days", "30", "--json"], timeout: 60).get()
+    }
+}
+
+extension Snapshot {
+    /// The report and limit stored under a pin key, or nil if it is no longer reported.
+    func find(key: String) -> (Report, Limit)? {
+        for report in reports {
+            for limit in report.limits where report.key(for: limit) == key { return (report, limit) }
+        }
+        return nil
+    }
+
+    /// Distinct providers in first-seen order.
+    var providers: [Report] {
+        var seen = Set<String>()
+        return reports.filter { seen.insert($0.provider).inserted }
+    }
+}
+
+extension Limit.Amount {
+    /// Percentage as used or remaining. Remaining is clamped at 0.
+    func percentage(remaining: Bool) -> String? {
+        guard let fraction else { return nil }
+        return (remaining ? max(0, 1 - fraction) : fraction).formatted(.percent.precision(.fractionLength(0...1)))
     }
 }
 
 @MainActor
 final class UsageStore: ObservableObject {
+    static let maxPins = 3
+    private static let defaults = UserDefaults.standard
+
+    let shortcut = GlobalShortcut()
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var checked: Date?
     @Published private(set) var error: String?
-    var missing: Bool { error == OMP.Failure.missing.rawValue }
     @Published private(set) var refreshing = false
-    @Published var pin = UserDefaults.standard.string(forKey: "pin") ?? "" {
-        didSet { UserDefaults.standard.set(pin, forKey: "pin") }
+    /// Insights replaces the report list in the popover. Not persisted.
+    @Published var insights = false
+    @Published private(set) var pins: [String]
+    @Published var remaining: Bool {
+        didSet {
+            Self.defaults.set(remaining, forKey: "remaining")
+            publishWidget()
+        }
+    }
+    @Published var filter: String {
+        didSet { Self.defaults.set(filter, forKey: "providerFilter") }
     }
 
-    var selection: (Report, Limit)? { snapshot?.selection(pin: pin) }
+    private var attempted: Date?
+    private var fingerprint: [String: String]?
+    private var unchanged = 0
+
+    var missing: Bool { error == OMP.Failure.missing.rawValue }
+
+    init() {
+        let defaults = Self.defaults
+        var saved = defaults.stringArray(forKey: "pins")
+        if saved == nil {
+            // Migrate the single pin from earlier versions.
+            let old = defaults.string(forKey: "pin") ?? ""
+            saved = old.isEmpty ? [] : [old]
+            defaults.set(saved, forKey: "pins")
+        }
+        pins = saved ?? []
+        defaults.removeObject(forKey: "pin")
+        remaining = defaults.bool(forKey: "remaining")
+        filter = defaults.string(forKey: "providerFilter") ?? ""
+    }
+
+    // MARK: Pins
+
+    var canAddPin: Bool { pins.count < Self.maxPins }
+
+    func isPinned(_ key: String) -> Bool { pins.contains(key) }
+
+    func togglePin(_ key: String) {
+        if let index = pins.firstIndex(of: key) {
+            pins.remove(at: index)
+        } else if canAddPin {
+            pins.append(key)
+        } else {
+            return
+        }
+        Self.defaults.set(pins, forKey: "pins")
+        publishWidget()
+    }
+
+    func clearPins() {
+        pins = []
+        Self.defaults.set(pins, forKey: "pins")
+        publishWidget()
+    }
+
+    /// Pinned limits that are still reported, in pin order.
+    var pinned: [(Report, Limit)] { pins.compactMap { snapshot?.find(key: $0) } }
+
+    /// What the menu bar shows: the pinned limits, or the most used one when no pin is available.
+    var selections: [(Report, Limit)] {
+        let pinned = pinned
+        if !pinned.isEmpty { return pinned }
+        return snapshot?.selection(pin: "").map { [$0] } ?? []
+    }
+
+    // MARK: Provider filter
+
+    var activeFilter: String {
+        snapshot?.providers.contains { $0.provider == filter } == true ? filter : ""
+    }
+
+    var visibleReports: [(offset: Int, element: Report)] {
+        let filter = activeFilter
+        return (snapshot?.reports ?? []).enumerated().filter { filter.isEmpty || $0.element.provider == filter }
+    }
+
+    // MARK: Refresh
+
+    /// Seconds to wait before the next automatic refresh: fast while usage is moving, backing off when idle.
+    var interval: TimeInterval {
+        if error != nil { return 120 }
+        return min(60 * pow(2, Double(min(unchanged, 8))), 600)
+    }
 
     func refresh(ifOlderThan age: TimeInterval = 0) {
         guard !refreshing else { return }
-        if error == nil, let checked, -checked.timeIntervalSinceNow < age { return }
+        if let attempted, -attempted.timeIntervalSinceNow < age { return }
+        attempted = Date()
         refreshing = true
         Task {
             let result = await Task.detached(priority: .utility) { OMP.fetch() }.value
             switch result {
             case .success(let usage):
+                let current = Self.fingerprint(of: usage)
+                unchanged = current == fingerprint ? unchanged + 1 : (fingerprint == nil ? 1 : 0)
+                fingerprint = current
                 snapshot = usage
                 checked = Date()
                 error = nil
+                publishWidget()
             case .failure(let failure):
                 if failure == .missing {
                     snapshot = nil
                     checked = nil
+                    fingerprint = nil
                 }
                 error = failure.rawValue
             }
             refreshing = false
         }
+    }
+
+    private static func fingerprint(of snapshot: Snapshot) -> [String: String] {
+        var values: [String: String] = [:]
+        for report in snapshot.reports {
+            for limit in report.limits {
+                let amount = limit.amount
+                values[report.key(for: limit)] = "\(amount.fraction ?? -1)|\(amount.used ?? -1)|\(amount.remaining ?? -1)|\(limit.status ?? "")"
+            }
+        }
+        return values
+    }
+
+    private func publishWidget() {
+        guard let snapshot else { return }
+        WidgetBridge.publish(snapshot: snapshot, keys: pins, remaining: remaining)
     }
 }

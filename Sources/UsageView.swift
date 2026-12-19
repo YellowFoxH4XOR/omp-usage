@@ -11,20 +11,24 @@ struct UsageView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if let reports = store.snapshot?.reports, !reports.isEmpty {
+            if let snapshot = store.snapshot, !snapshot.reports.isEmpty {
                 if let error = store.error {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(.orange).padding(.bottom, 8)
                 }
-                TimelineView(.periodic(from: .now, by: 30)) { clock in
-                    ScrollView {
-                        VStack(spacing: 8) {
-                            ForEach(reports.indices, id: \.self) { index in
-                                let report = reports[index]
-                                account(report, index: index, now: clock.date)
-                            }
-                        }.padding(.horizontal, 12).padding(.bottom, 6)
-                    }.scrollBounceBehavior(.basedOnSize)
+                if store.insights {
+                    InsightsView(snapshot: snapshot).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    filters(snapshot)
+                    TimelineView(.periodic(from: .now, by: 30)) { clock in
+                        ScrollView {
+                            VStack(spacing: 8) {
+                                ForEach(store.visibleReports, id: \.offset) { item in
+                                    account(item.element, index: item.offset, now: clock.date)
+                                }
+                            }.padding(.horizontal, 12).padding(.bottom, 6)
+                        }.scrollBounceBehavior(.basedOnSize)
+                    }
                 }
             } else {
                 VStack(spacing: 10) {
@@ -53,10 +57,16 @@ struct UsageView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("OMP Usage").font(.system(size: 16, weight: .semibold))
                 if let checked = store.checked {
-                    Text("Checked \(checked, style: .time) · Every 2 min").font(.caption).foregroundStyle(.secondary)
+                    Text("Checked \(checked, style: .time) · Auto-refresh").font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer()
+            Button { store.insights.toggle() } label: {
+                Image(systemName: "chart.xyaxis.line")
+                    .foregroundStyle(store.insights ? Color.white : Color.primary)
+                    .frame(width: 28, height: 28)
+                    .background(store.insights ? AnyShapeStyle(accent) : AnyShapeStyle(.quaternary), in: Circle())
+            }.disabled(store.snapshot == nil).help(store.insights ? "Back to usage" : "Show insights")
             Button { store.refresh() } label: {
                 Group {
                     if store.refreshing { ProgressView().controlSize(.small) }
@@ -64,7 +74,15 @@ struct UsageView: View {
                 }.frame(width: 28, height: 28).background(.quaternary, in: Circle())
             }.disabled(store.refreshing).help("Refresh usage").keyboardShortcut("r")
             Menu {
+                Picker("Show Usage As", selection: $store.remaining) {
+                    Text("Used").tag(false)
+                    Text("Remaining").tag(true)
+                }.pickerStyle(.inline)
                 Toggle("Show Account Names", isOn: $showAccounts)
+                Divider()
+                AlertSettings()
+                ShortcutSettings(shortcut: store.shortcut)
+                Divider()
                 Toggle("Launch at Login", isOn: Binding(get: { loginStatus == .enabled }, set: setLogin))
                 if loginStatus == .requiresApproval {
                     Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
@@ -75,6 +93,33 @@ struct UsageView: View {
                 Image(systemName: "ellipsis").frame(width: 28, height: 28).background(.quaternary, in: Circle())
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Settings")
         }.padding(.leading, 10).padding(.trailing, 16).frame(height: 64)
+    }
+
+    @ViewBuilder private func filters(_ snapshot: Snapshot) -> some View {
+        let providers = snapshot.providers
+        if providers.count > 1 {
+            let active = store.activeFilter
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    chip("All", tint: accent, selected: active.isEmpty) { store.filter = "" }
+                    ForEach(providers, id: \.provider) { report in
+                        let tint = providerStyle(report.provider).tint
+                        chip(report.names.short, tint: tint, selected: active == report.provider) {
+                            store.filter = report.provider
+                        }
+                    }
+                }.padding(.horizontal, 12)
+            }.scrollIndicators(.hidden).padding(.bottom, 8)
+        }
+    }
+
+    private func chip(_ title: String, tint: Color, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.caption.weight(.medium)).lineLimit(1)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(selected ? AnyShapeStyle(tint) : AnyShapeStyle(.quaternary), in: Capsule())
+        }
     }
 
     private func setLogin(_ enabled: Bool) {
@@ -88,15 +133,17 @@ struct UsageView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            if store.snapshot?.reports.isEmpty == false {
-                if store.pin.isEmpty {
+            if store.snapshot?.reports.isEmpty == false && !store.insights {
+                let count = store.pinned.count
+                if count == 0 {
                     Image(systemName: "arrow.up.right.circle")
-                    Text("Menu bar: highest % used")
+                    Text(store.pins.isEmpty ? "Menu bar: most used limit" : "Pins unavailable · showing most used")
                 } else {
-                    let pinned = store.selection.map { $0.key(for: $1) == store.pin } ?? false
                     Image(systemName: "pin.fill").foregroundStyle(accent)
-                    Text(pinned ? "Pinned to menu bar" : "Pin unavailable · showing highest")
-                    Button("Unpin") { store.pin = "" }.foregroundStyle(accent)
+                    Text(count == 1 ? "1 pinned to menu bar" : "\(count) pinned to menu bar")
+                }
+                if !store.pins.isEmpty {
+                    Button("Unpin All") { store.clearPins() }.foregroundStyle(accent)
                 }
             }
             Spacer()
@@ -142,10 +189,13 @@ struct UsageView: View {
     }
 
     private func limitRow(_ limit: Limit, key: String, tint: Color, now: Date) -> some View {
-        let pinned = store.pin == key
-        let fraction = limit.amount.fraction
-        let danger = (fraction ?? 0) >= 0.95 || limit.status == "exhausted"
-        let warning = (fraction ?? 0) >= 0.8 || limit.status == "warning"
+        let pinned = store.isPinned(key)
+        let remaining = store.remaining
+        let blocked = !pinned && !store.canAddPin
+        let used = limit.amount.fraction
+        let fraction = used.map { remaining ? max(0, 1 - $0) : $0 }
+        let danger = (used ?? 0) >= 0.95 || limit.status == "exhausted"
+        let warning = (used ?? 0) >= 0.8 || limit.status == "warning"
         let color = danger ? Color.red : (warning ? Color.orange : tint)
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
@@ -156,9 +206,10 @@ struct UsageView: View {
                         Text(countdown(reset, now)).font(.caption).foregroundStyle(.secondary)
                             .help(reset.formatted(date: .abbreviated, time: .shortened))
                     }
-                    Text(limit.amount.percentage ?? limit.status ?? "—")
+                    Text(limit.amount.percentage(remaining: remaining) ?? limit.status ?? "—")
                         .fontWeight(.semibold).monospacedDigit().foregroundStyle(danger ? .red : Color.primary)
                         .frame(minWidth: 46, alignment: .trailing)
+                    if remaining, fraction != nil { Text("left").font(.caption).foregroundStyle(.secondary) }
                 }
                 if let fraction {
                     GeometryReader { bounds in
@@ -171,12 +222,13 @@ struct UsageView: View {
                     Text(quantity).font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if fraction != nil {
-                Button { store.pin = pinned ? "" : key } label: {
+            if used != nil {
+                Button { store.togglePin(key) } label: {
                     Image(systemName: pinned ? "pin.fill" : "pin").font(.system(size: 12))
                         .foregroundStyle(pinned ? accent : Color.secondary)
                         .frame(width: 20, height: 24).contentShape(Rectangle())
-                }.help(pinned ? "Unpin" : "Show \(limit.label) in the menu bar")
+                }.disabled(blocked)
+                .help(pinned ? "Unpin" : blocked ? "Up to \(UsageStore.maxPins) limits can be pinned" : "Show \(limit.label) in the menu bar")
             }
         }.padding(.vertical, 4)
     }

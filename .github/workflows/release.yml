@@ -1,0 +1,29 @@
+name: Release macOS app
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release version
+        run: test "v$(plutil -extract CFBundleShortVersionString raw Info.plist)" = "$GITHUB_REF_NAME"
+      - name: Package and verify
+        run: |
+          make dmg
+          codesign --verify --deep --strict '.build/OMP Usage.app'
+          lipo -verify_arch arm64 x86_64 '.build/OMP Usage.app/Contents/MacOS/OMPUsage'
+          cd .build
+          hdiutil verify OMP-Usage.dmg
+          shasum -a 256 OMP-Usage.dmg > SHA256SUMS
+      - name: Publish downloadable app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" .build/OMP-Usage.dmg .build/SHA256SUMS --verify-tag --generate-notes --title "OMP Usage ${GITHUB_REF_NAME#v}" --notes 'Universal macOS 14+ build. Ad-hoc signed, not notarized. See the README for first-launch instructions.'

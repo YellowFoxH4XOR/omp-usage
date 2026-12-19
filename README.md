@@ -12,22 +12,27 @@
 2. Open the [DMG](https://github.com/YellowFoxH4XOR/omp-usage/releases/latest/download/OMP-Usage.dmg), drag **OMP Usage** to **Applications**, and launch it. Look for the gauge in the menu bar, not the Dock.
 3. The download is ad-hoc signed, not Apple-notarized. If macOS blocks the first launch, review the source or verify the release checksum first. If you trust it, go to **System Settings → Privacy & Security → Open Anyway**. You can also build locally below.
 
-If the app says **OMP not installed**, install the CLI and click refresh. The app checks its PATH, `~/.local/bin`, Homebrew, Bun, and common Node version manager locations. For a custom installation, make `omp` available in `~/.local/bin`.
+If the app says **OMP not installed**, install the CLI and click refresh. The app checks its PATH, `~/.local/bin`, and common installation directories. For a custom installation, make `omp` available in `~/.local/bin`.
+
+To update, quit OMP Usage and replace it with the latest app from the DMG.
 
 ## Use
 
-- The menu bar shows the **highest percentage used**, not the amount left. Click the gauge for all accounts. Click a pin to keep a specific limit in the menu bar.
+- Click the gauge or press **Option-Command-U**. Select a provider for a compact view. Pin up to three limits; without pins the menu bar shows the highest percentage used.
+- In **…**, switch between used and remaining, customize the global shortcut, or enable notifications at 80%, 90%, 100% and when exhausted limits reset.
+- Click the chart for 7- or 30-day history, usage pace, daily allowance and provider comparison. Estimates depend on OMP's recorded samples, not a guarantee of future usage.
+- On the desktop choose **Edit Widgets → OMP Usage**. The widget follows your pins and display preference. Keep the app running for fresh reports; macOS schedules widget redraws.
 - Check reset countdowns, credit balances and saved resets. Hover over a countdown for the exact local time.
-- Reports refresh every two minutes and on wake. Click refresh to check sooner. OMP may return cached reports.
+- Reports refresh about once a minute during activity and back off to ten minutes when idle. Click refresh to check sooner. OMP may return cached reports.
 - Use **…** to enable **Launch at Login** or show account names. Both are off by default.
 
 ## Privacy
 
-The app runs `omp usage --json` under your macOS account. OMP handles authentication and provider requests. The app keeps reports in memory, saves preferences locally, and doesn't run an analytics service. No separate API key is needed.
+The app runs `omp usage --json` and reads `omp usage --history` for insights. OMP handles authentication and provider requests. Preferences, alert progress and pins stay local. The app writes a summary without account identifiers to `~/Library/Application Support/OMPUsage/widget.json` for the widget. No analytics service or separate API key.
 
 ## Build locally
 
-With Xcode 16 or newer and its command-line tools installed, run these commands from the checkout:
+With Xcode 26 or newer and its command-line tools installed, run these commands from the checkout:
 
 ```sh
 make run    # Build, install in ~/Applications and launch

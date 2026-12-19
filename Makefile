@@ -12,7 +12,7 @@ build: .build/AppIcon.icns
 	cp .build/AppIcon.icns "$(APP)/Contents/Resources/"
 	cp "$$(xcrun swift build -c release $(ARCHS) --show-bin-path)/OMPUsage" "$(APP)/Contents/MacOS/OMPUsage"
 	xcrun strip -S -x "$(APP)/Contents/MacOS/OMPUsage"
-	codesign --force --sign - "$(APP)"
+	bash Widget/build.sh "$(APP)"
 
 Assets/AppIcon.png: Assets/Icon.swift
 	xcrun swift $< $@

@@ -5,9 +5,11 @@ import SwiftUI
 @MainActor
 final class MenuBar: NSObject, NSApplicationDelegate {
     let store = UsageStore()
+    let alerts = UsageAlerts()
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let popover = NSPopover()
     private var changes: AnyCancellable?
+    private var snapshots: AnyCancellable?
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -20,35 +22,50 @@ final class MenuBar: NSObject, NSApplicationDelegate {
         changes = store.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in
             self?.updateStatus()
         }
+        snapshots = store.$snapshot.compactMap { $0 }.sink { [weak self] snapshot in
+            self?.alerts.update(snapshot)
+        }
+        store.shortcut.action = { [weak self] in self?.toggle() }
         updateStatus()
         store.refresh()
-        timer = Timer.scheduledTimer(timeInterval: 120, target: self, selector: #selector(poll(_:)), userInfo: nil, repeats: true)
-        timer?.tolerance = 10
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(poll(_:)),
+        // Cheap tick; the store decides whether a refresh is due based on how quickly usage is changing.
+        timer = Timer.scheduledTimer(timeInterval: 30, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        timer?.tolerance = 5
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake),
             name: NSWorkspace.didWakeNotification, object: nil)
     }
 
-    @objc private func poll(_ sender: Any) { store.refresh(ifOlderThan: 30) }
+    @objc private func tick() { store.refresh(ifOlderThan: popover.isShown ? min(store.interval, 60) : store.interval) }
+    @objc private func wake() { store.refresh(ifOlderThan: 30) }
 
     private func updateStatus() {
         guard let button = item.button else { return }
         if popover.isShown { popover.contentSize = panelSize }
         let icon = store.error == nil ? "gauge.with.dots.needle.67percent" : "exclamationmark.triangle.fill"
         button.image = NSImage(systemSymbolName: icon, accessibilityDescription: "OMP Usage")
-        guard let (report, limit) = store.selection, let percent = limit.amount.percentage else {
+        let selections = store.selections
+        guard !selections.isEmpty else {
             button.title = store.missing ? " OMP not installed" : " OMP"
             button.toolTip = store.error ?? "OMP Usage"
             return
         }
-        button.title = " " + [report.names.short, limit.interval, percent].filter { !$0.isEmpty }.joined(separator: " ")
-        let details = "\(report.names.full) · \(limit.label): \(percent) used"
-        button.toolTip = store.error.map { "\($0)\nLast known: \(details)" } ?? details
+        let remaining = store.remaining
+        let parts = selections.map { report, limit -> (title: String, detail: String) in
+            let percent = limit.amount.percentage(remaining: remaining) ?? limit.status ?? "—"
+            let title = [report.names.short, limit.interval, percent].filter { !$0.isEmpty }.joined(separator: " ")
+            return (title, "\(report.names.full) · \(limit.label): \(percent) \(remaining ? "left" : "used")")
+        }
+        button.title = " " + parts.map(\.title).joined(separator: " · ") + (remaining && parts.count == 1 ? " left" : "")
+        let details = parts.map(\.detail).joined(separator: "\n")
+        button.toolTip = store.error.map { "\($0)\nLast known:\n\(details)" } ?? details
     }
 
     private var panelSize: NSSize {
         let available = item.button?.window?.screen?.visibleFrame.height ?? 800
-        let rows = store.snapshot?.reports ?? []
-        let height = rows.isEmpty ? 236 : rows.reduce(112) { sum, report in
+        if store.insights { return NSSize(width: 460, height: min(640, available - 50)) }
+        let rows = store.visibleReports.map(\.element)
+        let chips = (store.snapshot?.providers.count ?? 0) > 1 ? 36 : 0
+        let height = store.snapshot?.reports.isEmpty != false ? 236 : rows.reduce(112 + chips) { sum, report in
             sum + 58 + max(1, report.limits.count) * 33
                 + report.limits.filter { $0.amount.quantity != nil }.count * 17
                 + ((report.resetCredits?.availableCount ?? 0) > 0 ? 21 : 0)
@@ -62,6 +79,7 @@ final class MenuBar: NSObject, NSApplicationDelegate {
             popover.performClose(nil)
             return
         }
+        store.insights = false
         store.refresh(ifOlderThan: 30)
         let controller = NSHostingController(rootView: UsageView(store: store))
         controller.sizingOptions = []
