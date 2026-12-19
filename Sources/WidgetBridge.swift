@@ -42,6 +42,9 @@ enum WidgetBridge {
     }
 
     private static func write(_ payload: WidgetPayload) {
+        var content = payload
+        content.updated = .distantPast
+        guard content != lastContent || -lastReload.timeIntervalSinceNow >= 600 else { return }
         let files = FileManager.default
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .secondsSince1970
@@ -53,14 +56,8 @@ enum WidgetBridge {
         } catch {
             return
         }
-        // Reload on visible changes; otherwise only refresh the widget's "updated" time occasionally.
-        var content = payload
-        content.updated = .distantPast
-        let changed = content != lastContent
-        if changed || -lastReload.timeIntervalSinceNow > 600 {
-            lastContent = content
-            lastReload = Date()
-            WidgetCenter.shared.reloadTimelines(ofKind: WidgetStorage.kind)
-        }
+        lastContent = content
+        lastReload = payload.updated
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetStorage.kind)
     }
 }

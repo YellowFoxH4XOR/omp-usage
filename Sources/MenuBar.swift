@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 
 @MainActor
-final class MenuBar: NSObject, NSApplicationDelegate {
+final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let store = UsageStore()
     let alerts = UsageAlerts()
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -11,6 +11,7 @@ final class MenuBar: NSObject, NSApplicationDelegate {
     private var changes: AnyCancellable?
     private var snapshots: AnyCancellable?
     private var timer: Timer?
+    private var statusIcon: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = item.button else { return }
@@ -19,7 +20,9 @@ final class MenuBar: NSObject, NSApplicationDelegate {
         button.imagePosition = .imageLeading
         button.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
         popover.behavior = .transient
-        changes = store.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in
+        popover.animates = false
+        popover.delegate = self
+        changes = store.objectWillChange.debounce(for: .zero, scheduler: RunLoop.main).sink { [weak self] in
             self?.updateStatus()
         }
         snapshots = store.$snapshot.compactMap { $0 }.sink { [weak self] snapshot in
@@ -40,9 +43,15 @@ final class MenuBar: NSObject, NSApplicationDelegate {
 
     private func updateStatus() {
         guard let button = item.button else { return }
-        if popover.isShown { popover.contentSize = panelSize }
+        if popover.isShown {
+            let size = panelSize
+            if popover.contentSize != size { popover.contentSize = size }
+        }
         let icon = store.error == nil ? "gauge.with.dots.needle.67percent" : "exclamationmark.triangle.fill"
-        button.image = NSImage(systemSymbolName: icon, accessibilityDescription: "OMP Usage")
+        if statusIcon != icon {
+            statusIcon = icon
+            button.image = NSImage(systemSymbolName: icon, accessibilityDescription: "OMP Usage")
+        }
         let selections = store.selections
         guard !selections.isEmpty else {
             button.title = store.missing ? " OMP not installed" : " OMP"
@@ -55,9 +64,11 @@ final class MenuBar: NSObject, NSApplicationDelegate {
             let title = [report.names.short, limit.interval, percent].filter { !$0.isEmpty }.joined(separator: " ")
             return (title, "\(report.names.full) · \(limit.label): \(percent) \(remaining ? "left" : "used")")
         }
-        button.title = " " + parts.map(\.title).joined(separator: " · ") + (remaining && parts.count == 1 ? " left" : "")
+        let title = " " + parts.map(\.title).joined(separator: " · ") + (remaining && parts.count == 1 ? " left" : "")
+        if button.title != title { button.title = title }
         let details = parts.map(\.detail).joined(separator: "\n")
-        button.toolTip = store.error.map { "\($0)\nLast known:\n\(details)" } ?? details
+        let tip = store.error.map { "\($0)\nLast known:\n\(details)" } ?? details
+        if button.toolTip != tip { button.toolTip = tip }
     }
 
     private var panelSize: NSSize {
@@ -71,6 +82,11 @@ final class MenuBar: NSObject, NSApplicationDelegate {
                 + ((report.resetCredits?.availableCount ?? 0) > 0 ? 21 : 0)
         }
         return NSSize(width: 398, height: min(CGFloat(height), 700, available - 50))
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        // Keep the history cache, not a hidden view tree observing every refresh.
+        popover.contentViewController = nil
     }
 
     @objc private func toggle() {

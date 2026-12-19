@@ -117,6 +117,7 @@ final class UsageStore: ObservableObject {
     private static let defaults = UserDefaults.standard
 
     let shortcut = GlobalShortcut()
+    let insightsModel = InsightsModel()
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var checked: Date?
     @Published private(set) var error: String?
@@ -135,7 +136,11 @@ final class UsageStore: ObservableObject {
     }
 
     private var attempted: Date?
-    private var fingerprint: [String: String]?
+    private struct Metric: Equatable {
+        let fraction, used, remaining: Double?
+        let status: String?
+    }
+    private var fingerprint: [String: Metric]?
     private var unchanged = 0
 
     var missing: Bool { error == OMP.Failure.missing.rawValue }
@@ -236,12 +241,13 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    private static func fingerprint(of snapshot: Snapshot) -> [String: String] {
-        var values: [String: String] = [:]
+    private static func fingerprint(of snapshot: Snapshot) -> [String: Metric] {
+        var values: [String: Metric] = [:]
         for report in snapshot.reports {
             for limit in report.limits {
                 let amount = limit.amount
-                values[report.key(for: limit)] = "\(amount.fraction ?? -1)|\(amount.used ?? -1)|\(amount.remaining ?? -1)|\(limit.status ?? "")"
+                values[report.key(for: limit)] = Metric(fraction: amount.fraction, used: amount.used,
+                                                         remaining: amount.remaining, status: limit.status)
             }
         }
         return values

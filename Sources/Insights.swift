@@ -29,13 +29,15 @@ private struct HistoryFile: Decodable {
     init(from decoder: Decoder) throws {
         var list = try decoder.container(keyedBy: Keys.self).nestedUnkeyedContainer(forKey: .entries)
         var result: [HistoryEntry] = []
+        result.reserveCapacity(list.count ?? 0)
         while !list.isAtEnd {
             if let entry = try? list.decode(HistoryEntry.self) { result.append(entry) }
-            else { _ = try? list.decode(Skip.self) }
+            else { _ = try list.decode(Skip.self) }
         }
         entries = result
     }
 }
+
 
 /// All history rows OMP recorded for one credential of one provider.
 private struct AccountGroup {
@@ -48,9 +50,9 @@ private struct AccountGroup {
     init(key: String, entries: [HistoryEntry]) {
         self.key = key
         self.entries = entries
-        emails = Set(entries.compactMap { $0.email?.lowercased() })
-        ids = Set(entries.compactMap { $0.accountId?.lowercased() })
-        latest = entries.map(\.recordedAt).max() ?? 0
+        emails = Set(entries.lazy.compactMap { $0.email?.lowercased() })
+        ids = Set(entries.lazy.compactMap { $0.accountId?.lowercased() })
+        latest = entries.lazy.map(\.recordedAt).max() ?? 0
     }
 
     var hasIdentity: Bool { !emails.isEmpty || !ids.isEmpty }
@@ -120,9 +122,16 @@ private struct Sample: Identifiable {
     let boundary: Date?
 }
 
-private struct Segment: Identifiable {
-    let id: Int
-    let samples: [Sample]
+private extension Array where Element == Sample {
+    // History and the live tail are time ordered. Find the first sample at or after the cursor.
+    func lowerBound(_ date: Date) -> Int {
+        var low = 0, high = count
+        while low < high {
+            let mid = (low + high) / 2
+            if self[mid].date < date { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
 }
 
 private struct Forecast {
@@ -178,20 +187,14 @@ private struct Track: Identifiable {
         return "\(Int((window / 3600).rounded()))h"
     }
 
-    func segments(since start: Date) -> [Segment] {
-        var order: [Int] = []
-        var buckets: [Int: [Sample]] = [:]
-        for sample in samples where sample.date >= start {
-            if buckets[sample.cycle] == nil { order.append(sample.cycle) }
-            buckets[sample.cycle, default: []].append(sample)
-        }
-        return order.map { Segment(id: $0, samples: buckets[$0] ?? []) }
-    }
-
     func nearest(to date: Date, within limit: TimeInterval = .infinity) -> Sample? {
-        guard let best = samples.min(by: { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }),
-              abs(best.date.timeIntervalSince(date)) <= limit else { return nil }
-        return best
+        guard !samples.isEmpty else { return nil }
+        var index = samples.lowerBound(date)
+        if index == samples.count || (index > 0 && date.timeIntervalSince(samples[index - 1].date) <= samples[index].date.timeIntervalSince(date)) {
+            index -= 1
+        }
+        let best = samples[index]
+        return abs(best.date.timeIntervalSince(date)) <= limit ? best : nil
     }
 
     func forecast(days: Int, now: Date) -> Forecast {
@@ -199,13 +202,14 @@ private struct Track: Identifiable {
             return Forecast(pace: .unknown("Limit reached"), eta: 0, atReset: 1, runsOut: true)
         }
         let cycleID = samples.last?.cycle ?? 0
-        let cycle = samples.filter { $0.cycle == cycleID }
+        let cycleStart = samples.lastIndex(where: { $0.cycle != cycleID }).map { $0 + 1 } ?? 0
+        let cycle = samples[cycleStart...]
         var forecast = Forecast(pace: .unknown("Not enough history in this cycle yet"))
         forecast.average = averagePerDay(days: days, now: now)
         guard cycle.count >= 2 else { return forecast }
 
         let lookback = max(2 * 3600, min((window ?? 7 * 86400) / 2, 48 * 3600))
-        var recent = cycle.filter { $0.date >= now.addingTimeInterval(-lookback) }
+        var recent = samples[max(cycleStart, samples.lowerBound(now.addingTimeInterval(-lookback)))...]
         if recent.count < 3 { recent = cycle }
         guard let first = recent.first, let last = recent.last,
               last.date.timeIntervalSince(first.date) >= 1200 else {
@@ -213,12 +217,15 @@ private struct Track: Identifiable {
             return forecast
         }
         // Least-squares slope of usage over time.
-        let xs = recent.map { $0.date.timeIntervalSince(first.date) }
-        let ys = recent.map(\.value)
         let n = Double(recent.count)
-        let meanX = xs.reduce(0, +) / n, meanY = ys.reduce(0, +) / n
+        let meanX = recent.reduce(0.0) { $0 + $1.date.timeIntervalSince(first.date) } / n
+        let meanY = recent.reduce(0.0) { $0 + $1.value } / n
         var covariance = 0.0, variance = 0.0
-        for (x, y) in zip(xs, ys) { covariance += (x - meanX) * (y - meanY); variance += (x - meanX) * (x - meanX) }
+        for point in recent {
+            let dx = point.date.timeIntervalSince(first.date) - meanX
+            covariance += dx * (point.value - meanY)
+            variance += dx * dx
+        }
         let slope = variance > 0 ? covariance / variance : 0
         guard slope > 1e-9 else { forecast.pace = .idle; return forecast }
 
@@ -238,15 +245,13 @@ private struct Track: Identifiable {
     /// Mean consumption per day over the visible range, summed across reset cycles.
     private func averagePerDay(days: Int, now: Date) -> Double? {
         let start = now.addingTimeInterval(-Double(days) * 86400)
-        let visible = samples.filter { $0.date >= start }
+        let visible = samples[samples.lowerBound(start)...]
         guard let first = visible.first, let last = visible.last else { return nil }
         let span = last.date.timeIntervalSince(first.date)
         guard span >= 6 * 3600 else { return nil }
-        var consumed = 0.0
-        for (cycle, group) in Dictionary(grouping: visible, by: \.cycle) {
-            guard let low = group.first, let high = group.last else { continue }
-            consumed += high.value - low.value
-            if cycle != first.cycle { consumed += low.value }   // usage before the first sample after a reset
+        var consumed = last.value - first.value
+        for point in visible.dropFirst() where point.boundary != nil {
+            consumed += samples[point.id - 1].value
         }
         return max(0, consumed) / (span / 86400)
     }
@@ -300,21 +305,25 @@ private func buildTracks(_ snapshot: Snapshot, entries: [HistoryEntry]) -> [Trac
     let reports = snapshot.reports
     let matched = matchHistory(reports, entries)
     var tracks: [Track] = []
+    // Charts groups series across plots, so cycle IDs must be unique across providers.
+    var cycle = 0
     for (index, report) in reports.enumerated() {
         let siblings = reports.indices.filter { reports[$0].provider == report.provider }
         let ordinal = siblings.count > 1 ? (siblings.firstIndex(of: index) ?? 0) + 1 : nil
         let accountEntries = matched[index]
+        let byLimit = Dictionary(grouping: accountEntries, by: \.limitId)
         for limit in report.limits {
             guard let live = limit.amount.fraction else { continue }
             let duration = windowSeconds(limit)
-            var rows = accountEntries.filter { $0.limitId == limit.id }
+            var rows = byLimit[limit.id] ?? []
             if rows.isEmpty {
-                // Different id scheme between live and history: fall back to label, then to unique window length.
+                // Different id scheme between live and history: fall back to label.
                 rows = accountEntries.filter { ($0.label ?? "").caseInsensitiveCompare(limit.label) == .orderedSame }
             }
             rows.sort { $0.recordedAt < $1.recordedAt }
 
             var points: [(date: Date, value: Double, reset: Date?)] = []
+            points.reserveCapacity(rows.count + 1)
             for row in rows {
                 guard let value = row.usedFraction, value.isFinite else { continue }
                 let date = Date(timeIntervalSince1970: row.recordedAt / 1000)
@@ -325,15 +334,14 @@ private func buildTracks(_ snapshot: Snapshot, entries: [HistoryEntry]) -> [Trac
             let current = min(1, max(0, live))
             let now = report.fetchedAt.map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date()
             let livePoint = (date: now, value: current, reset: limit.reset)
-            if let last = points.last, now.timeIntervalSince(last.date) < 60 {
-                points[points.count - 1] = livePoint
-            } else if points.last.map({ now > $0.date }) ?? true {
-                points.append(livePoint)
-            }
+            // A cached live report can predate one or more history rows. Keep the tail sorted.
+            while let last = points.last, now.timeIntervalSince(last.date) < 60 { points.removeLast() }
+            points.append(livePoint)
 
             // Split into cycles wherever usage resets.
             var samples: [Sample] = []
-            var cycle = 0
+            samples.reserveCapacity(points.count)
+            cycle += 1
             for (i, point) in points.enumerated() {
                 var boundary: Date?
                 if i > 0 {
@@ -381,76 +389,146 @@ private func amountText(_ value: Double) -> String {
     value.formatted(.number.precision(.significantDigits(1...3)))
 }
 
+// The store owns this cache, not the transient popover. Coalesce refreshes while OMP runs.
+@MainActor @Observable
+final class InsightsModel {
+    fileprivate private(set) var tracks: [Track] = []
+    fileprivate private(set) var loading = false
+    fileprivate private(set) var failed = false
+    fileprivate private(set) var hasHistory = false
+    fileprivate private(set) var now = Date()
+    @ObservationIgnored private var entries: [HistoryEntry] = []
+    @ObservationIgnored private var loadedAt: Date?
+    @ObservationIgnored private var revision: Date?
+    @ObservationIgnored private var pending: (Snapshot, Date)?
+
+    func refresh(_ snapshot: Snapshot, checked: Date, force: Bool = false) {
+        if loading {
+            pending = (snapshot, checked)
+            return
+        }
+        let fetch = force || failed || (loadedAt.map { -$0.timeIntervalSinceNow >= 300 } ?? true)
+        guard fetch || revision != checked else { return }
+        loading = true
+        Task {
+            let cached = entries
+            let (rows, prepared) = await Task.detached(priority: .userInitiated) {
+                let rows = fetch ? OMP.historyData().flatMap { try? JSONDecoder().decode(HistoryFile.self, from: $0).entries } : nil
+                return (rows, buildTracks(snapshot, entries: rows ?? cached))
+            }.value
+            if fetch {
+                failed = rows == nil
+                if let rows {
+                    entries = rows
+                    loadedAt = Date()
+                    hasHistory = true
+                }
+            }
+            revision = checked
+            now = Date()
+            tracks = prepared
+            loading = false
+            if let (next, time) = pending {
+                pending = nil
+                if time != checked { refresh(next, checked: time) }
+            }
+        }
+    }
+}
+
+// Cursor changes invalidate only the readout and overlay, never the series or forecast cards.
+@Observable private final class PlotCursor {
+    var date: Date?
+}
+
+private struct CursorReadout<Content: View>: View {
+    let cursor: PlotCursor
+    let content: (Date?) -> Content
+    var body: some View { content(cursor.date) }
+}
+
+private struct PlotOverlay: View {
+    let proxy: ChartProxy
+    let cursor: PlotCursor
+    let track: Track?
+
+    var body: some View {
+        GeometryReader { geometry in
+            if let anchor = proxy.plotFrame {
+                let plot = geometry[anchor]
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                    if let date = cursor.date, let x = proxy.position(forX: date), x >= 0, x <= plot.width {
+                        Rectangle().fill(.secondary.opacity(0.5)).frame(width: 1).offset(x: x)
+                        if let track, let sample = track.nearest(to: date), let y = proxy.position(forY: sample.value) {
+                            Circle().fill(track.tint).frame(width: 9, height: 9).position(x: x, y: y)
+                        }
+                    }
+                }
+                .frame(width: plot.width, height: plot.height)
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let point): select(point.x)
+                    case .ended: cursor.date = nil
+                    }
+                }
+                .gesture(DragGesture(minimumDistance: 0).onChanged { select($0.location.x) })
+                .offset(x: plot.minX, y: plot.minY)
+            }
+        }
+    }
+
+    private func select(_ x: CGFloat) {
+        guard let date: Date = proxy.value(atX: x) else { return }
+        let snapped = track?.nearest(to: date)?.date ?? date
+        if cursor.date != snapped { cursor.date = snapped }
+    }
+}
+
 // MARK: - View
 
 struct InsightsView: View {
+    let model: InsightsModel
     let snapshot: Snapshot
+    let checked: Date
 
     @AppStorage("insightsDays") private var storedDays = 7
     @AppStorage("insightsTrack") private var storedTrack = ""
     @AppStorage("showAccounts") private var showAccounts = false
-    @State private var entries: [HistoryEntry]?
-    @State private var loadedAt: Date?
-    @State private var loading = false
-    @State private var failed = false
-    @State private var tracks: [Track] = []
-    @State private var selection: Date?
-    @State private var compareSelection: Date?
-
-    init(snapshot: Snapshot) { self.snapshot = snapshot }
-
+    @State private var selection = PlotCursor()
+    @State private var compareSelection = PlotCursor()
+    private var tracks: [Track] { model.tracks }
     private var days: Int { storedDays == 30 ? 30 : 7 }
 
-    private var stamp: String {
-        snapshot.reports.map { report in
-            report.limits.map { "\(report.key(for: $0))|\($0.amount.fraction ?? -1)|\($0.window?.resetsAt ?? 0)|\($0.status ?? "")" }
-                .joined(separator: ";") + "@\(report.fetchedAt ?? 0)"
-        }.joined(separator: "\n")
-    }
-
     var body: some View {
-        let now = Date()
+        let now = model.now
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 12) {
                     Color.clear.frame(height: 0).id("top")
-                    controls
                     if let track = selectedTrack {
+                        controls
                         detail(track, now: now)
                         comparison(now: now, proxy: proxy)
                         Text("Projections assume your recent pace continues. History comes from OMP's hourly usage snapshots.")
                             .font(.caption2).foregroundStyle(.tertiary).multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity).padding(.horizontal, 8)
+                    } else if model.loading {
+                        ProgressView("Loading history…").padding()
                     } else {
                         emptyState
                     }
                 }.padding(.horizontal, 12).padding(.vertical, 4)
             }.scrollBounceBehavior(.basedOnSize)
         }
-        .task(id: stamp) { await refresh(force: false) }
-        .onChange(of: storedDays) { selection = nil; compareSelection = nil }
-        .onChange(of: storedTrack) { selection = nil }
+        .task(id: checked) { model.refresh(snapshot, checked: checked) }
+        .onChange(of: storedDays) { selection.date = nil; compareSelection.date = nil }
+        .onChange(of: storedTrack) { selection.date = nil }
     }
 
     private var selectedTrack: Track? {
         tracks.first { $0.id == storedTrack } ?? tracks.max { $0.current < $1.current }
-    }
-
-    // MARK: Loading
-
-    private func refresh(force: Bool) async {
-        let stale = loadedAt.map { Date().timeIntervalSince($0) > 300 } ?? true
-        if (force || stale || failed) && !loading {
-            loading = true
-            let result = await Task.detached(priority: .utility) { () -> [HistoryEntry]? in
-                guard let data = OMP.historyData() else { return nil }
-                return (try? JSONDecoder().decode(HistoryFile.self, from: data))?.entries
-            }.value
-            loading = false
-            if let result { entries = result; failed = false; loadedAt = Date() } else { failed = true }
-        }
-        guard !Task.isCancelled else { return }
-        tracks = buildTracks(snapshot, entries: entries ?? [])
     }
 
     // MARK: Sections
@@ -466,11 +544,11 @@ struct InsightsView: View {
                 Text("7d").tag(7)
                 Text("30d").tag(30)
             }.labelsHidden().pickerStyle(.segmented).frame(width: 96)
-            Button { Task { await refresh(force: true) } } label: {
+            Button { model.refresh(snapshot, checked: checked, force: true) } label: {
                 Group {
-                    if loading { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.clockwise") }
+                    if model.loading { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.clockwise") }
                 }.frame(width: 24, height: 24).background(.quaternary, in: Circle())
-            }.disabled(loading).help("Reload history")
+            }.disabled(model.loading).help("Reload history")
         }
     }
 
@@ -498,7 +576,7 @@ struct InsightsView: View {
         return VStack(spacing: 12) {
             card {
                 VStack(alignment: .leading, spacing: 8) {
-                    readout(track, now: now)
+                    CursorReadout(cursor: selection) { readout(track, now: now, selection: $0) }
                     historyChart(track, forecast: forecast, now: now)
                     coverage(track, now: now)
                 }
@@ -508,7 +586,7 @@ struct InsightsView: View {
         }
     }
 
-    private func readout(_ track: Track, now: Date) -> some View {
+    private func readout(_ track: Track, now: Date, selection: Date?) -> some View {
         let sample = selection.flatMap { track.nearest(to: $0) }
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
@@ -537,7 +615,8 @@ struct InsightsView: View {
     }
 
     private func delta(of sample: Sample, in track: Track) -> String? {
-        guard sample.id > 0, let previous = track.samples.first(where: { $0.id == sample.id - 1 }) else { return nil }
+        guard sample.id > 0 else { return nil }
+        let previous = track.samples[sample.id - 1]
         if sample.cycle != previous.cycle { return "after reset" }
         let change = sample.value - previous.value
         guard abs(change) >= 0.0005 else { return "±0" }
@@ -547,34 +626,42 @@ struct InsightsView: View {
     @ViewBuilder
     private func historyChart(_ track: Track, forecast: Forecast, now: Date) -> some View {
         let start = now.addingTimeInterval(-Double(days) * 86400)
-        let segments = track.segments(since: start)
-        let visibleCount = segments.reduce(0) { $0 + $1.samples.count }
-        if visibleCount >= 2 {
+        let visible = track.samples[track.samples.lowerBound(start)...]
+        if visible.count >= 2 {
             let projection = projection(track, forecast: forecast, now: now)
             let end = projection?.end ?? now
-            let picked = selection.flatMap { track.nearest(to: $0) }
+            let gradient = LinearGradient(colors: [track.tint.opacity(0.3), track.tint.opacity(0.02)],
+                                          startPoint: .top, endPoint: .bottom)
             Chart {
                 RuleMark(y: .value("Limit", 1)).foregroundStyle(.red.opacity(0.35))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
-                ForEach(segments) { segment in
-                    if let boundary = segment.samples.first?.boundary {
-                        RuleMark(x: .value("Reset", boundary)).foregroundStyle(.secondary.opacity(0.45))
-                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    }
-                    ForEach(segment.samples) { sample in
+                ForEach(visible.compactMap(\.boundary), id: \.self) { boundary in
+                    RuleMark(x: .value("Reset", boundary)).foregroundStyle(.secondary.opacity(0.45))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                }
+                if #available(macOS 15, *) {
+                    AreaPlot(visible, x: .value("Time", \.date), y: .value("Used", \.value),
+                             series: .value("Cycle", \.cycle), stacking: .unstacked)
+                        .foregroundStyle(gradient).interpolationMethod(.monotone)
+                    LinePlot(visible, x: .value("Time", \.date), y: .value("Used", \.value),
+                             series: .value("Cycle", \.cycle))
+                        .foregroundStyle(track.tint).lineStyle(StrokeStyle(lineWidth: 2, lineJoin: .round))
+                        .interpolationMethod(.monotone)
+                } else {
+                    ForEach(visible) { sample in
                         AreaMark(x: .value("Time", sample.date), yStart: .value("Base", 0),
-                                 yEnd: .value("Used", sample.value), series: .value("Cycle", segment.id))
-                            .foregroundStyle(LinearGradient(colors: [track.tint.opacity(0.3), track.tint.opacity(0.02)],
-                                                            startPoint: .top, endPoint: .bottom))
-                            .interpolationMethod(.monotone)
+                                 yEnd: .value("Used", sample.value), series: .value("Cycle", sample.cycle))
+                            .foregroundStyle(gradient).interpolationMethod(.monotone)
                         LineMark(x: .value("Time", sample.date), y: .value("Used", sample.value),
-                                 series: .value("Cycle", segment.id))
+                                 series: .value("Cycle", sample.cycle))
                             .foregroundStyle(track.tint).lineStyle(StrokeStyle(lineWidth: 2, lineJoin: .round))
                             .interpolationMethod(.monotone)
-                        if visibleCount <= 48 {
-                            PointMark(x: .value("Time", sample.date), y: .value("Used", sample.value))
-                                .symbolSize(14).foregroundStyle(track.tint)
-                        }
+                    }
+                }
+                if visible.count <= 48 {
+                    ForEach(visible) { sample in
+                        PointMark(x: .value("Time", sample.date), y: .value("Used", sample.value))
+                            .symbolSize(14).foregroundStyle(track.tint)
                     }
                 }
                 if let projection, let origin = track.samples.last {
@@ -588,13 +675,8 @@ struct InsightsView: View {
                     RuleMark(x: .value("Reset", reset)).foregroundStyle(.secondary.opacity(0.45))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 }
-                if let picked {
-                    RuleMark(x: .value("Selected", picked.date)).foregroundStyle(.secondary.opacity(0.5))
-                    PointMark(x: .value("Time", picked.date), y: .value("Used", picked.value))
-                        .symbolSize(60).foregroundStyle(track.tint)
-                }
             }
-            .chartXSelection(value: $selection)
+            .chartOverlay { PlotOverlay(proxy: $0, cursor: selection, track: track) }
             .chartXScale(domain: start...end)
             .chartYScale(domain: 0...1.05)
             .chartYAxis {
@@ -617,15 +699,15 @@ struct InsightsView: View {
 
     private var placeholder: some View {
         VStack(spacing: 6) {
-            if loading && entries == nil {
+            if model.loading && !model.hasHistory {
                 ProgressView().controlSize(.small)
                 Text("Loading history…").font(.callout).foregroundStyle(.secondary)
-            } else if failed && entries == nil {
+            } else if model.failed && !model.hasHistory {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                 Text("History unavailable").font(.callout.weight(.medium))
                 Text("Couldn't read history from OMP. Live figures below still work.")
                     .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button("Retry") { Task { await refresh(force: true) } }.buttonStyle(.bordered).controlSize(.small)
+                Button("Retry") { model.refresh(snapshot, checked: checked, force: true) }.buttonStyle(.bordered).controlSize(.small)
             } else {
                 Image(systemName: "hourglass").foregroundStyle(.secondary)
                 Text("Collecting history").font(.callout.weight(.medium))
@@ -814,26 +896,31 @@ struct InsightsView: View {
         let start = now.addingTimeInterval(-Double(days) * 86400)
         let names = headlines.map(\.name)
         return VStack(alignment: .leading, spacing: 6) {
-            compareReadout(headlines)
+            CursorReadout(cursor: compareSelection) { compareReadout(headlines, compareSelection: $0) }
             Chart {
                 ForEach(headlines) { track in
-                    ForEach(track.segments(since: start)) { segment in
-                        ForEach(segment.samples) { sample in
+                    let visible = track.samples[track.samples.lowerBound(start)...]
+                    let name = track.name
+                    if #available(macOS 15, *) {
+                        LinePlot(visible, x: .value("Time", \.date), y: .value("Used", \.value),
+                                 series: .value("Cycle", \.cycle))
+                            .foregroundStyle(by: .value("Limit", name))
+                            .lineStyle(StrokeStyle(lineWidth: 1.8, lineJoin: .round))
+                            .interpolationMethod(.monotone)
+                    } else {
+                        ForEach(visible) { sample in
                             LineMark(x: .value("Time", sample.date), y: .value("Used", sample.value),
-                                     series: .value("Series", "\(track.id)#\(segment.id)"))
-                                .foregroundStyle(by: .value("Limit", track.name))
+                                     series: .value("Cycle", sample.cycle))
+                                .foregroundStyle(by: .value("Limit", name))
                                 .lineStyle(StrokeStyle(lineWidth: 1.8, lineJoin: .round))
                                 .interpolationMethod(.monotone)
                         }
                     }
                 }
-                if let compareSelection {
-                    RuleMark(x: .value("Selected", compareSelection)).foregroundStyle(.secondary.opacity(0.5))
-                }
             }
             .chartForegroundStyleScale(domain: names, range: headlines.map(\.tint))
             .chartLegend(.hidden)
-            .chartXSelection(value: $compareSelection)
+            .chartOverlay { PlotOverlay(proxy: $0, cursor: compareSelection, track: nil) }
             .chartXScale(domain: start...now)
             .chartYScale(domain: 0...1.05)
             .chartYAxis {
@@ -852,12 +939,10 @@ struct InsightsView: View {
         }
     }
 
-    private func compareReadout(_ headlines: [Track]) -> some View {
+    private func compareReadout(_ headlines: [Track], compareSelection: Date?) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            if let compareSelection {
-                Text(compareSelection.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            Text(compareSelection?.formatted(.dateTime.month(.abbreviated).day().hour().minute()) ?? "Now")
+                .font(.caption).foregroundStyle(.secondary)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), alignment: .leading)], alignment: .leading, spacing: 2) {
                 ForEach(headlines) { track in
                     let value = compareSelection.map { selected in

@@ -16,8 +16,9 @@ struct UsageView: View {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(.orange).padding(.bottom, 8)
                 }
-                if store.insights {
-                    InsightsView(snapshot: snapshot).frame(maxWidth: .infinity, maxHeight: .infinity)
+                if store.insights, let checked = store.checked {
+                    InsightsView(model: store.insightsModel, snapshot: snapshot, checked: checked)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     filters(snapshot)
                     TimelineView(.periodic(from: .now, by: 30)) { clock in
