@@ -32,7 +32,7 @@ The app runs `omp usage --json` and reads `omp usage --history` for insights. OM
 
 ## Build locally
 
-With Xcode 26 or newer and its command-line tools installed, run these commands from the checkout:
+With Xcode 27 and its command-line tools installed, run these commands from the checkout:
 
 ```sh
 make run    # Build, install in ~/Applications and launch
