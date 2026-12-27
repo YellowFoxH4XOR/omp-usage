@@ -1,8 +1,54 @@
 import SwiftUI
 import ServiceManagement
 
+extension UsageStore {
+    /// Estimated height of the usage panel. `chrome` is everything except the filter row and reports.
+    func panelHeight(chrome: CGFloat, limit: CGFloat) -> CGFloat {
+        if insights { return min(640, limit) }
+        guard snapshot?.reports.isEmpty == false else { return min(236, limit) }
+        let chips: CGFloat = (snapshot?.providers.count ?? 0) > 1 ? 36 : 0
+        var height = chrome + chips
+        for (_, report) in visibleReports {
+            let quantities = report.limits.filter { $0.amount.quantity != nil }.count
+            height += 58 + CGFloat(max(1, report.limits.count) * 33 + quantities * 17)
+            if (report.resetCredits?.availableCount ?? 0) > 0 { height += 21 }
+        }
+        return min(height, 700, limit)
+    }
+}
+
+extension Limit {
+    /// Warning color for high usage, or nil when there is nothing to warn about.
+    var severity: Color? {
+        let used = amount.fraction ?? 0
+        if used >= 0.95 || status == "exhausted" { return .red }
+        if used >= 0.8 || status == "warning" { return .orange }
+        return nil
+    }
+}
+
+func providerStyle(_ id: String) -> (icon: String, tint: Color) {
+    switch id {
+    case "anthropic": ("sun.max.fill", Color(red: 0.82, green: 0.4, blue: 0.24))
+    case "github-copilot": ("eyeglasses", .purple)
+    case "opencode-go": ("terminal.fill", .blue)
+    case "openai-codex": ("chevron.left.forwardslash.chevron.right", .teal)
+    default: ("cpu", .indigo)
+    }
+}
+
+func countdown(_ reset: Date, _ now: Date) -> String {
+    let minutes = Int(ceil(reset.timeIntervalSince(now) / 60))
+    if minutes <= 0 { return "Reset due" }
+    if minutes < 60 { return "Resets in \(minutes)m" }
+    if minutes < 1440 { return "Resets in \(minutes / 60)h \(minutes % 60)m" }
+    return "Resets in \(minutes / 1440)d \(minutes / 60 % 24)h"
+}
+
 struct UsageView: View {
     @ObservedObject var store: UsageStore
+    /// Size of the camera housing when shown around it, or nil in the popover.
+    var notch: CGSize?
     @AppStorage("showAccounts") private var showAccounts = false
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
@@ -19,6 +65,8 @@ struct UsageView: View {
                 if store.insights, let checked = store.checked {
                     InsightsView(model: store.insightsModel, snapshot: snapshot, checked: checked)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if notch != nil {
+                    compact(snapshot)
                 } else {
                     filters(snapshot)
                     TimelineView(.periodic(from: .now, by: 30)) { clock in
@@ -43,57 +91,121 @@ struct UsageView: View {
                         .font(.headline).multilineTextAlignment(.center)
                 }.padding(.horizontal).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            footer
+            if notch == nil { footer }
         }
         .buttonStyle(.plain)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(notch == nil ? Color(nsColor: .windowBackgroundColor) : .clear)
         .alert("Launch at Login", isPresented: Binding(get: { loginError != nil }, set: { if !$0 { loginError = nil } })) {
             Button("OK") { loginError = nil }
         } message: { Text(loginError ?? "") }
     }
 
-    private var header: some View {
-        HStack(spacing: 9) {
-            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 42, height: 42)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("OMP Usage").font(.system(size: 16, weight: .semibold))
-                if let checked = store.checked {
-                    Text("Checked \(checked, style: .time) · Auto-refresh").font(.caption).foregroundStyle(.secondary)
+    @ViewBuilder private var header: some View {
+        if let notch {
+            // Only the space on either side of the housing is visible.
+            HStack(spacing: 0) {
+                refreshButton(20).frame(maxWidth: .infinity, alignment: .leading)
+                Color.clear.frame(width: notch.width)
+                HStack(spacing: 6) {
+                    insightsButton(20)
+                    settings(20)
+                }.frame(maxWidth: .infinity, alignment: .trailing)
+            }.padding(.horizontal, 10).frame(height: notch.height).padding(.bottom, 6)
+        } else {
+            HStack(spacing: 9) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 42, height: 42)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("OMP Usage").font(.system(size: 16, weight: .semibold))
+                    if let checked = store.checked {
+                        Text("Checked \(checked, style: .time) · Auto-refresh").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+                Spacer()
+                insightsButton(28)
+                refreshButton(28)
+                settings(28)
+            }.padding(.leading, 10).padding(.trailing, 16).frame(height: 64)
+        }
+    }
+
+    private func insightsButton(_ size: CGFloat) -> some View {
+        Button { store.insights.toggle() } label: {
+            Image(systemName: "chart.xyaxis.line")
+                .foregroundStyle(store.insights ? Color.white : Color.primary)
+                .frame(width: size, height: size)
+                .background(store.insights ? AnyShapeStyle(accent) : AnyShapeStyle(.quaternary), in: Circle())
+        }.disabled(store.snapshot == nil).help(store.insights ? "Back to usage" : "Show insights")
+    }
+
+    private func refreshButton(_ size: CGFloat) -> some View {
+        Button { store.refresh() } label: {
+            Group {
+                if store.refreshing { ProgressView().controlSize(.small) }
+                else { Image(systemName: "arrow.clockwise") }
+            }.frame(width: size, height: size).background(.quaternary, in: Circle())
+        }.disabled(store.refreshing).help("Refresh usage").keyboardShortcut("r")
+    }
+
+    private func settings(_ size: CGFloat) -> some View {
+        Menu {
+            if notch != nil {
+                if let checked = store.checked { Text("Checked \(checked, style: .time)") }
+                if !store.pins.isEmpty { Button("Unpin All") { store.clearPins() } }
+                Divider()
             }
-            Spacer()
-            Button { store.insights.toggle() } label: {
-                Image(systemName: "chart.xyaxis.line")
-                    .foregroundStyle(store.insights ? Color.white : Color.primary)
-                    .frame(width: 28, height: 28)
-                    .background(store.insights ? AnyShapeStyle(accent) : AnyShapeStyle(.quaternary), in: Circle())
-            }.disabled(store.snapshot == nil).help(store.insights ? "Back to usage" : "Show insights")
-            Button { store.refresh() } label: {
-                Group {
-                    if store.refreshing { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "arrow.clockwise") }
-                }.frame(width: 28, height: 28).background(.quaternary, in: Circle())
-            }.disabled(store.refreshing).help("Refresh usage").keyboardShortcut("r")
-            Menu {
-                Picker("Show Usage As", selection: $store.remaining) {
-                    Text("Used").tag(false)
-                    Text("Remaining").tag(true)
-                }.pickerStyle(.inline)
-                Toggle("Show Account Names", isOn: $showAccounts)
-                Divider()
-                AlertSettings()
-                ShortcutSettings(shortcut: store.shortcut)
-                Divider()
-                Toggle("Launch at Login", isOn: Binding(get: { loginStatus == .enabled }, set: setLogin))
-                if loginStatus == .requiresApproval {
-                    Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
-                }
-                Divider()
-                Button("About OMP Usage") { NSApp.orderFrontStandardAboutPanel(nil) }
-            } label: {
-                Image(systemName: "ellipsis").frame(width: 28, height: 28).background(.quaternary, in: Circle())
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Settings")
-        }.padding(.leading, 10).padding(.trailing, 16).frame(height: 64)
+            Picker("Show Usage As", selection: $store.remaining) {
+                Text("Used").tag(false)
+                Text("Remaining").tag(true)
+            }.pickerStyle(.inline)
+            Toggle("Show Account Names", isOn: $showAccounts)
+            if NotchController.hasNotch { Toggle("Show in Notch", isOn: $store.notch) }
+            Divider()
+            AlertSettings()
+            ShortcutSettings(shortcut: store.shortcut)
+            Divider()
+            Toggle("Launch at Login", isOn: Binding(get: { loginStatus == .enabled }, set: setLogin))
+            if loginStatus == .requiresApproval {
+                Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+            }
+            Divider()
+            Button("About OMP Usage") { NSApp.orderFrontStandardAboutPanel(nil) }
+            if notch != nil { Button("Quit OMP Usage") { NSApp.terminate(nil) }.keyboardShortcut("q") }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: size, height: size).background(.quaternary, in: Circle())
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Settings")
+    }
+
+    /// Every limit on its own line, grouped by account.
+    private func compact(_ snapshot: Snapshot) -> some View {
+        TimelineView(.periodic(from: .now, by: 30)) { clock in
+            ScrollView {
+                VStack(spacing: CompactRow.groupGap) {
+                    ForEach(Array(snapshot.reports.enumerated()).filter { !$0.element.limits.isEmpty }, id: \.offset) { index, report in
+                        VStack(spacing: 0) {
+                            ForEach(report.limits) { limit in
+                                HStack(spacing: 4) {
+                                    CompactRow(report: report, limit: limit, ordinal: snapshot.ordinal(at: index),
+                                               remaining: store.remaining, now: clock.date)
+                                    pinButton(limit, key: report.key(for: limit), size: 10)
+                                }
+                            }
+                        }
+                    }
+                }.padding(.leading, 12).padding(.trailing, 6)
+            }.scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private func pinButton(_ limit: Limit, key: String, size: CGFloat) -> some View {
+        let pinned = store.isPinned(key)
+        let blocked = !pinned && !store.canAddPin
+        return Button { store.togglePin(key) } label: {
+            Image(systemName: pinned ? "pin.fill" : "pin").font(.system(size: size))
+                .foregroundStyle(pinned ? accent : Color.secondary)
+                .frame(width: 20, height: 22).contentShape(Rectangle())
+        }.disabled(blocked || limit.amount.fraction == nil).opacity(limit.amount.fraction == nil ? 0 : 1)
+        .help(pinned ? "Unpin" : blocked ? "Up to \(UsageStore.maxPins) limits can be pinned"
+              : "Show \(limit.label) in the \(notch == nil ? "menu bar" : "notch")")
     }
 
     @ViewBuilder private func filters(_ snapshot: Snapshot) -> some View {
@@ -141,7 +253,7 @@ struct UsageView: View {
                     Text(store.pins.isEmpty ? "Menu bar: most used limit" : "Pins unavailable · showing most used")
                 } else {
                     Image(systemName: "pin.fill").foregroundStyle(accent)
-                    Text(count == 1 ? "1 pinned to menu bar" : "\(count) pinned to menu bar")
+                    Text("\(count) pinned to menu bar")
                 }
                 if !store.pins.isEmpty {
                     Button("Unpin All") { store.clearPins() }.foregroundStyle(accent)
@@ -190,14 +302,11 @@ struct UsageView: View {
     }
 
     private func limitRow(_ limit: Limit, key: String, tint: Color, now: Date) -> some View {
-        let pinned = store.isPinned(key)
         let remaining = store.remaining
-        let blocked = !pinned && !store.canAddPin
         let used = limit.amount.fraction
         let fraction = used.map { remaining ? max(0, 1 - $0) : $0 }
-        let danger = (used ?? 0) >= 0.95 || limit.status == "exhausted"
-        let warning = (used ?? 0) >= 0.8 || limit.status == "warning"
-        let color = danger ? Color.red : (warning ? Color.orange : tint)
+        let danger = limit.severity == .red
+        let color = limit.severity ?? tint
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
@@ -224,31 +333,8 @@ struct UsageView: View {
                 }
             }
             if used != nil {
-                Button { store.togglePin(key) } label: {
-                    Image(systemName: pinned ? "pin.fill" : "pin").font(.system(size: 12))
-                        .foregroundStyle(pinned ? accent : Color.secondary)
-                        .frame(width: 20, height: 24).contentShape(Rectangle())
-                }.disabled(blocked)
-                .help(pinned ? "Unpin" : blocked ? "Up to \(UsageStore.maxPins) limits can be pinned" : "Show \(limit.label) in the menu bar")
+                pinButton(limit, key: key, size: 12)
             }
         }.padding(.vertical, 4)
-    }
-
-    private func providerStyle(_ id: String) -> (icon: String, tint: Color) {
-        switch id {
-        case "anthropic": ("sun.max.fill", Color(red: 0.82, green: 0.4, blue: 0.24))
-        case "github-copilot": ("eyeglasses", .purple)
-        case "opencode-go": ("terminal.fill", .blue)
-        case "openai-codex": ("chevron.left.forwardslash.chevron.right", .teal)
-        default: ("cpu", accent)
-        }
-    }
-
-    private func countdown(_ reset: Date, _ now: Date) -> String {
-        let minutes = Int(ceil(reset.timeIntervalSince(now) / 60))
-        if minutes <= 0 { return "Reset due" }
-        if minutes < 60 { return "Resets in \(minutes)m" }
-        if minutes < 1440 { return "Resets in \(minutes / 60)h \(minutes % 60)m" }
-        return "Resets in \(minutes / 1440)d \(minutes / 60 % 24)h"
     }
 }

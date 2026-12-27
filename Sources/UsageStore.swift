@@ -147,6 +147,10 @@ final class UsageStore: ObservableObject {
             publishWidget()
         }
     }
+    /// Use the camera housing instead of the menu bar on displays that have one.
+    @Published var notch: Bool {
+        didSet { Self.defaults.set(notch, forKey: "notch") }
+    }
     @Published var filter: String {
         didSet { Self.defaults.set(filter, forKey: "providerFilter") }
     }
@@ -173,6 +177,7 @@ final class UsageStore: ObservableObject {
         pins = saved ?? []
         defaults.removeObject(forKey: "pin")
         remaining = defaults.bool(forKey: "remaining")
+        notch = defaults.object(forKey: "notch") as? Bool ?? true
         filter = defaults.string(forKey: "providerFilter") ?? ""
     }
 
@@ -208,6 +213,23 @@ final class UsageStore: ObservableObject {
         let pinned = pinned
         if !pinned.isEmpty { return pinned }
         return snapshot?.selection(pin: "").map { [$0] } ?? []
+    }
+
+    struct StatusPart {
+        let label, percent, detail: String
+        let limit: Limit
+    }
+
+    /// Compact text for each selection, shared by the menu bar and the notch.
+    var statusParts: [StatusPart] {
+        selections.map { report, limit in
+            let percent = limit.amount.percentage(remaining: remaining) ?? limit.status ?? "—"
+            return StatusPart(
+                label: [report.names.short, report.shortLabel(for: limit)].filter { !$0.isEmpty }.joined(separator: " "),
+                percent: percent,
+                detail: "\(report.names.full) · \(report.label(for: limit)): \(percent) \(remaining ? "left" : "used")",
+                limit: limit)
+        }
     }
 
     // MARK: Provider filter

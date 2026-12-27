@@ -19,6 +19,7 @@ To update, quit OMP Usage and replace it with the latest app from the DMG.
 ## Use
 
 - Click the gauge or press **Option-Command-U**. Select a provider for a compact view. Pin up to three limits; without pins the menu bar shows the highest percentage used.
+- On a MacBook with a notch, a provider icon and percentage sit beside the notch instead. Hover to see your top limits, or click for everything. With several pins, the first two show beside the notch and hovering shows all of them. The menu bar item returns while a display without a notch is connected. Turn this off with **… → Show in Notch**.
 - In **…**, switch between used and remaining, customize the global shortcut, or enable notifications at 80%, 90%, 100% and when exhausted limits reset.
 - Click the chart for 7- or 30-day history, usage pace, daily allowance and provider comparison. Estimates depend on OMP's recorded samples, not a guarantee of future usage.
 - On the desktop choose **Edit Widgets → OMP Usage**. The widget follows your pins and display preference. Keep the app running for fresh reports; macOS schedules widget redraws.
