@@ -35,6 +35,8 @@ final class GlobalShortcut: ObservableObject {
     @Published var enabled: Bool { didSet { save(); register() } }
     @Published var key: Int { didSet { save(); register() } }
     @Published var modifiers: Int { didSet { save(); register() } }
+    /// A bare key, or Shift alone, would swallow ordinary typing everywhere.
+    var usable: Bool { modifiers & (controlKey | optionKey | cmdKey) != 0 }
     /// True when the system refused the combination (usually taken by another app).
     @Published private(set) var failed = false
 
@@ -79,8 +81,7 @@ final class GlobalShortcut: ObservableObject {
         if let hotKey { UnregisterEventHotKey(hotKey) }
         hotKey = nil
         failed = false
-        // A bare key would swallow ordinary typing everywhere.
-        guard enabled, modifiers != 0 else { return }
+        guard enabled, usable else { return }
         let id = EventHotKeyID(signature: OSType(0x4F4D5055), id: 1) // 'OMPU'
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(UInt32(key), UInt32(modifiers), id, GetApplicationEventTarget(), 0, &ref)
@@ -107,8 +108,8 @@ struct ShortcutSettings: View {
             }.pickerStyle(.menu)
             if shortcut.enabled {
                 Divider()
-                if shortcut.modifiers == 0 {
-                    Text("Choose at least one modifier")
+                if !shortcut.usable {
+                    Text("Add Control, Option or Command")
                 } else if shortcut.failed {
                     Text("\(shortcut.display) is already in use")
                 }

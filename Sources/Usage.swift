@@ -1,7 +1,28 @@
 import Foundation
 
+/// Decodes an array element by element, so one malformed record never discards the rest.
+/// Throws when there were records but none could be read.
+@propertyWrapper
+struct Lossy<Element: Decodable>: Decodable {
+    private struct Item: Decodable {
+        let value: Element?
+        init(from decoder: Decoder) throws { value = try? Element(from: decoder) }
+    }
+    let wrappedValue: [Element]
+
+    init(from decoder: Decoder) throws {
+        let items = try decoder.singleValueContainer().decode([Item].self)
+        wrappedValue = items.compactMap(\.value)
+        if wrappedValue.isEmpty, !items.isEmpty {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "No readable records"))
+        }
+    }
+}
+
+extension Lossy: Sendable where Element: Sendable {}
+
 struct Snapshot: Decodable {
-    let reports: [Report]
+    @Lossy var reports: [Report]
 
     func selection(pin: String) -> (Report, Limit)? {
         var highest: (Report, Limit)?
@@ -27,7 +48,7 @@ struct Report: Decodable {
     }
     let provider: String
     let fetchedAt: Double?
-    let limits: [Limit]
+    @Lossy var limits: [Limit]
     let metadata: Metadata?
     let resetCredits: Resets?
 
@@ -44,6 +65,23 @@ struct Report: Decodable {
     var account: String? { metadata?.email ?? metadata?.accountId }
     var plan: String? { metadata?.subscriptionPlan ?? metadata?.plan ?? metadata?.planType }
 
+    /// The limit's label without a leading provider name: "Claude 5 Hour" becomes "5 Hour".
+    func label(for limit: Limit) -> String {
+        for name in [names.full, names.short] where limit.label.hasPrefix(name + " ") {
+            return String(limit.label.dropFirst(name.count + 1))
+        }
+        return limit.label
+    }
+
+    /// Compact menu bar label: the interval, qualified when another limit here shares it ("7d Fable").
+    func shortLabel(for limit: Limit) -> String {
+        func qualifier(_ limit: Limit) -> Substring? { limit.label.firstMatch(of: /\(([^()]+)\)\s*$/)?.1 }
+        let peers = limits.filter { $0.interval == limit.interval && $0.id != limit.id }
+        if peers.isEmpty { return limit.interval }
+        if let own = qualifier(limit) { return limit.interval.isEmpty ? String(own) : "\(limit.interval) \(own)" }
+        return peers.allSatisfy { qualifier($0) != nil } && !limit.interval.isEmpty ? limit.interval : label(for: limit)
+    }
+
     func key(for limit: Limit) -> String {
         let identity = metadata?.credentialId.map(String.init) ?? account ?? ""
         return "\(provider)/\(identity)/\(limit.id)"
@@ -53,7 +91,7 @@ struct Report: Decodable {
 struct Limit: Decodable, Identifiable {
     struct Window: Decodable {
         let id: String?
-        let resetsAt: Double?
+        let resetsAt, durationMs: Double?
     }
     struct Amount: Decodable {
         let used, limit, remaining, usedFraction, remainingFraction: Double?

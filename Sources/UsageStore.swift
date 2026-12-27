@@ -7,6 +7,7 @@ enum OMP {
         case launch = "Couldn't launch omp. Check that it can run."
         case failed = "Usage unavailable. Check your OMP sign-in or connection."
         case timeout = "OMP took too long to respond."
+        case crashed = "OMP quit unexpectedly."
         case invalid = "Couldn't read the usage report from OMP."
     }
 
@@ -45,7 +46,7 @@ enum OMP {
     }
 
     /// Runs `omp` with the given arguments and returns its stdout. Blocking: call off the main thread.
-    private static func run(_ arguments: [String], timeout: TimeInterval = 45) -> Result<Data, Failure> {
+    static func run(_ arguments: [String], timeout: TimeInterval = 45) -> Result<Data, Failure> {
         let home = FileManager.default.homeDirectoryForCurrentUser
         var environment = ProcessInfo.processInfo.environment
         guard let executable = locate(home: home, environment: &environment) else { return .failure(.missing) }
@@ -59,14 +60,23 @@ enum OMP {
         process.standardError = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
+        let started = DispatchTime.now()
         do { try process.run() } catch { return .failure(.launch) }
 
-        let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
-        defer { deadline.cancel() }
+        // The read below ends only when every process holding the pipe is gone, so signal the whole
+        // group when omp leads one, and follow up with SIGKILL in case SIGTERM is ignored.
+        let pid = process.processIdentifier
+        let leads = getpgid(pid) == pid
+        let stops = [(SIGTERM, timeout), (SIGKILL, timeout + 2)].map { signal, delay in
+            let stop = DispatchWorkItem { if leads || process.isRunning { kill(leads ? -pid : pid, signal) } }
+            DispatchQueue.global().asyncAfter(deadline: started + delay, execute: stop)
+            return stop
+        }
+        defer { stops.forEach { $0.cancel() } }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard process.terminationReason == .exit else { return .failure(.timeout) }
+        guard DispatchTime.now() < started + timeout else { return .failure(.timeout) }
+        guard process.terminationReason == .exit else { return .failure(.crashed) }
         guard process.terminationStatus == 0 else { return .failure(.failed) }
         return .success(data)
     }
@@ -94,6 +104,12 @@ extension Snapshot {
             for limit in report.limits where report.key(for: limit) == key { return (report, limit) }
         }
         return nil
+    }
+
+    /// Position of a report among the accounts of its provider, or nil when it is the only one.
+    func ordinal(at index: Int) -> Int? {
+        let siblings = reports.indices.filter { reports[$0].provider == reports[index].provider }
+        return siblings.count > 1 ? siblings.firstIndex(of: index).map { $0 + 1 } : nil
     }
 
     /// Distinct providers in first-seen order.

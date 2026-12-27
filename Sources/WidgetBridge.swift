@@ -34,7 +34,7 @@ enum WidgetBridge {
 
         let entries = (picked + others).prefix(maxEntries).map { item in
             WidgetPayload.Entry(
-                provider: item.report.names.short, label: item.limit.label, interval: item.limit.interval,
+                provider: item.report.names.short, label: item.report.label(for: item.limit), interval: item.limit.interval,
                 used: item.limit.amount.fraction, detail: item.limit.amount.quantity,
                 reset: item.limit.reset, pinned: item.pinned)
         }

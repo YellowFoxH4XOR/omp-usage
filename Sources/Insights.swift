@@ -19,25 +19,9 @@ private struct HistoryEntry: Decodable {
     var key: String { accountKey ?? "" }
 }
 
-/// Decodes `entries` one by one so a single malformed record never discards the history.
 private struct HistoryFile: Decodable {
-    let entries: [HistoryEntry]
-
-    private enum Keys: String, CodingKey { case entries }
-    private struct Skip: Decodable {}
-
-    init(from decoder: Decoder) throws {
-        var list = try decoder.container(keyedBy: Keys.self).nestedUnkeyedContainer(forKey: .entries)
-        var result: [HistoryEntry] = []
-        result.reserveCapacity(list.count ?? 0)
-        while !list.isAtEnd {
-            if let entry = try? list.decode(HistoryEntry.self) { result.append(entry) }
-            else { _ = try list.decode(Skip.self) }
-        }
-        entries = result
-    }
+    @Lossy var entries: [HistoryEntry]
 }
-
 
 /// All history rows OMP recorded for one credential of one provider.
 private struct AccountGroup {
@@ -45,6 +29,8 @@ private struct AccountGroup {
     let entries: [HistoryEntry]
     let emails: Set<String>
     let ids: Set<String>
+    /// OMP keys look like "oauth|account:<id>|email:<address>|org:<id>".
+    let fields: Set<Substring>
     let latest: Double
 
     init(key: String, entries: [HistoryEntry]) {
@@ -52,6 +38,7 @@ private struct AccountGroup {
         self.entries = entries
         emails = Set(entries.lazy.compactMap { $0.email?.lowercased() })
         ids = Set(entries.lazy.compactMap { $0.accountId?.lowercased() })
+        fields = Set(key.lowercased().split(separator: "|"))
         latest = entries.lazy.map(\.recordedAt).max() ?? 0
     }
 
@@ -59,12 +46,12 @@ private struct AccountGroup {
 
     func idMatches(_ report: Report) -> Bool {
         guard let id = report.metadata?.accountId?.lowercased(), !id.isEmpty else { return false }
-        return ids.contains(id) || key.lowercased().contains(id)
+        return ids.contains(id) || fields.contains("account:\(id)")
     }
 
     func emailMatches(_ report: Report) -> Bool {
         guard let email = report.metadata?.email?.lowercased(), !email.isEmpty else { return false }
-        return emails.contains(email) || key.lowercased().contains(email)
+        return emails.contains(email) || fields.contains("email:\(email)")
     }
 
     /// True when nothing proves this group belongs to a different account than `report`.
@@ -112,7 +99,7 @@ private func matchHistory(_ reports: [Report], _ entries: [HistoryEntry]) -> [[H
 
 // MARK: - Model
 
-private struct Sample: Identifiable {
+struct Sample: Identifiable {
     let id: Int
     let date: Date
     let value: Double
@@ -120,6 +107,36 @@ private struct Sample: Identifiable {
     let cycle: Int
     /// Set on the first sample of a cycle that follows a reset: when the reset took effect.
     let boundary: Date?
+}
+
+/// Splits time-ordered readings into cycles wherever usage resets. `cycle` carries the last id used.
+func splitCycles(_ points: [(date: Date, value: Double, reset: Date?)], window: TimeInterval?, cycle: inout Int) -> [Sample] {
+    var samples: [Sample] = []
+    samples.reserveCapacity(points.count)
+    cycle += 1
+    for (i, point) in points.enumerated() {
+        var boundary: Date?
+        if i > 0 {
+            let previous = points[i - 1]
+            // An unused window slides its reset time forward with the clock. Nothing was reset.
+            let wasIdle = previous.value < 0.005
+            var reset = point.value < previous.value - 0.02
+            if !(wasIdle && point.value < 0.005) {
+                if let due = previous.reset, point.date >= due { reset = true }
+                else if let before = previous.reset, let after = point.reset,
+                        after.timeIntervalSince(before) > max(600, (window ?? 0) * 0.05) { reset = true }
+            }
+            if reset {
+                cycle += 1
+                if !wasIdle {
+                    if let due = previous.reset, due >= previous.date, due <= point.date { boundary = due }
+                    else { boundary = point.date }
+                }
+            }
+        }
+        samples.append(Sample(id: i, date: point.date, value: point.value, reset: point.reset, cycle: cycle, boundary: boundary))
+    }
+    return samples
 }
 
 private extension Array where Element == Sample {
@@ -280,6 +297,7 @@ private struct Track: Identifiable {
 }
 
 private func windowSeconds(_ limit: Limit) -> TimeInterval? {
+    if let duration = limit.window?.durationMs, duration > 0 { return duration / 1000 }
     for token in [limit.window?.id, limit.id, limit.label].compactMap({ $0?.lowercased() }) {
         if token.contains("month") { return 30 * 86400 }
         if token.contains("week") { return 7 * 86400 }
@@ -308,8 +326,7 @@ private func buildTracks(_ snapshot: Snapshot, entries: [HistoryEntry]) -> [Trac
     // Charts groups series across plots, so cycle IDs must be unique across providers.
     var cycle = 0
     for (index, report) in reports.enumerated() {
-        let siblings = reports.indices.filter { reports[$0].provider == report.provider }
-        let ordinal = siblings.count > 1 ? (siblings.firstIndex(of: index) ?? 0) + 1 : nil
+        let ordinal = snapshot.ordinal(at: index)
         let accountEntries = matched[index]
         let byLimit = Dictionary(grouping: accountEntries, by: \.limitId)
         for limit in report.limits {
@@ -338,26 +355,7 @@ private func buildTracks(_ snapshot: Snapshot, entries: [HistoryEntry]) -> [Trac
             while let last = points.last, now.timeIntervalSince(last.date) < 60 { points.removeLast() }
             points.append(livePoint)
 
-            // Split into cycles wherever usage resets.
-            var samples: [Sample] = []
-            samples.reserveCapacity(points.count)
-            cycle += 1
-            for (i, point) in points.enumerated() {
-                var boundary: Date?
-                if i > 0 {
-                    let previous = points[i - 1]
-                    var reset = point.value < previous.value - 0.02
-                    if let due = previous.reset, point.date >= due { reset = true }
-                    else if let before = previous.reset, let after = point.reset,
-                            after.timeIntervalSince(before) > max(600, (duration ?? 0) * 0.05) { reset = true }
-                    if reset {
-                        cycle += 1
-                        if let due = previous.reset, due >= previous.date, due <= point.date { boundary = due }
-                        else { boundary = point.date }
-                    }
-                }
-                samples.append(Sample(id: i, date: point.date, value: point.value, reset: point.reset, cycle: cycle, boundary: boundary))
-            }
+            let samples = splitCycles(points, window: duration, cycle: &cycle)
             tracks.append(Track(
                 id: report.key(for: limit), reportIndex: index, providerName: report.names.short,
                 providerFull: report.names.full, label: limit.label, ordinal: ordinal,
@@ -473,7 +471,8 @@ private struct PlotOverlay: View {
                     case .ended: cursor.date = nil
                     }
                 }
-                .gesture(DragGesture(minimumDistance: 0).onChanged { select($0.location.x) })
+                // Hover may have ended mid-drag, so a drag clears its own readout.
+                .gesture(DragGesture(minimumDistance: 0).onChanged { select($0.location.x) }.onEnded { _ in cursor.date = nil })
                 .offset(x: plot.minX, y: plot.minY)
             }
         }
@@ -525,6 +524,11 @@ struct InsightsView: View {
         .task(id: checked) { model.refresh(snapshot, checked: checked) }
         .onChange(of: storedDays) { selection.date = nil; compareSelection.date = nil }
         .onChange(of: storedTrack) { selection.date = nil }
+        // Scrolling moves the charts out from under a still pointer without ending the hover.
+        .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) { _ in
+            selection.date = nil
+            compareSelection.date = nil
+        }
     }
 
     private var selectedTrack: Track? {
@@ -667,6 +671,7 @@ struct InsightsView: View {
                 if let projection, let origin = track.samples.last {
                     LineMark(x: .value("Time", origin.date), y: .value("Used", origin.value), series: .value("Cycle", -1))
                         .foregroundStyle(projection.color)
+                        .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                     LineMark(x: .value("Time", projection.end), y: .value("Used", projection.value), series: .value("Cycle", -1))
                         .foregroundStyle(projection.color)
                         .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
@@ -824,7 +829,7 @@ struct InsightsView: View {
             allowanceCaption = parts.isEmpty ? "To last until reset" : parts.joined(separator: " · ")
         } else {
             allowanceValue = "—"
-            allowanceCaption = track.exhausted ? "Wait for reset" : "Reset time unknown"
+            allowanceCaption = track.exhausted ? "Wait for reset" : track.reset == nil ? "Reset time unknown" : "Reset due"
         }
 
         var resetValue = "—", resetCaption = "No projection"
@@ -880,12 +885,12 @@ struct InsightsView: View {
                 }
                 VStack(spacing: 0) {
                     ForEach(rows, id: \.0.id) { track, forecast in
-                        compareRow(track, forecast, now: now)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                storedTrack = track.id
-                                withAnimation { proxy.scrollTo("top", anchor: .top) }
-                            }
+                        Button {
+                            storedTrack = track.id
+                            withAnimation { proxy.scrollTo("top", anchor: .top) }
+                        } label: {
+                            compareRow(track, forecast, now: now).contentShape(Rectangle())
+                        }
                     }
                 }
             }

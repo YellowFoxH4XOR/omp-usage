@@ -8,6 +8,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let alerts = UsageAlerts()
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let popover = NSPopover()
+    private let tooltips = TooltipGuard()
     private var changes: AnyCancellable?
     private var snapshots: AnyCancellable?
     private var timer: Timer?
@@ -26,7 +27,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.updateStatus()
         }
         snapshots = store.$snapshot.compactMap { $0 }.sink { [weak self] snapshot in
-            self?.alerts.update(snapshot)
+            guard let alerts = self?.alerts else { return }
+            Task { await alerts.update(snapshot) }
         }
         store.shortcut.action = { [weak self] in self?.toggle() }
         updateStatus()
@@ -61,8 +63,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let remaining = store.remaining
         let parts = selections.map { report, limit -> (title: String, detail: String) in
             let percent = limit.amount.percentage(remaining: remaining) ?? limit.status ?? "—"
-            let title = [report.names.short, limit.interval, percent].filter { !$0.isEmpty }.joined(separator: " ")
-            return (title, "\(report.names.full) · \(limit.label): \(percent) \(remaining ? "left" : "used")")
+            let title = [report.names.short, report.shortLabel(for: limit), percent].filter { !$0.isEmpty }.joined(separator: " ")
+            return (title, "\(report.names.full) · \(report.label(for: limit)): \(percent) \(remaining ? "left" : "used")")
         }
         let title = " " + parts.map(\.title).joined(separator: " · ") + (remaining && parts.count == 1 ? " left" : "")
         if button.title != title { button.title = title }
@@ -85,6 +87,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        tooltips.dismiss()
         // Keep the history cache, not a hidden view tree observing every refresh.
         popover.contentViewController = nil
     }
@@ -95,6 +98,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(nil)
             return
         }
+        tooltips.dismiss()
         store.insights = false
         store.refresh(ifOlderThan: 30)
         let controller = NSHostingController(rootView: UsageView(store: store))

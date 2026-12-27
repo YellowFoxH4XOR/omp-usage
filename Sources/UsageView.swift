@@ -159,6 +159,7 @@ struct UsageView: View {
                 Image(systemName: style.icon).foregroundStyle(style.tint)
                     .frame(width: 22, height: 22).background(style.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
                 Text(report.names.full).font(.headline).fixedSize()
+                    .help(report.fetchedAt.map { "Reported \(Date(timeIntervalSince1970: $0 / 1000).formatted())" } ?? report.names.full)
                 if let plan = report.plan, !plan.isEmpty, plan != report.names.full {
                     Text(plan).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 7).padding(.vertical, 2)
                         .background(.quaternary, in: Capsule())
@@ -166,8 +167,8 @@ struct UsageView: View {
                 Spacer(minLength: 0)
                 if showAccounts, let identity = report.account {
                     Text(identity).font(.caption).foregroundStyle(.secondary).truncationMode(.middle).help(identity)
-                } else if let reports = store.snapshot?.reports, reports.indices.contains(where: { $0 != index && reports[$0].provider == report.provider }) {
-                    Text("Account \(index + 1)").font(.caption).foregroundStyle(.secondary)
+                } else if let ordinal = store.snapshot?.ordinal(at: index) {
+                    Text("Account \(ordinal)").font(.caption).foregroundStyle(.secondary)
                 }
             }.lineLimit(1).padding(.bottom, 6)
             if report.limits.isEmpty { Text("No limits reported").foregroundStyle(.secondary) }
@@ -186,7 +187,6 @@ struct UsageView: View {
         .padding(.horizontal, 13).padding(.vertical, 10)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).stroke(.primary.opacity(0.07)))
-        .help(report.fetchedAt.map { "Reported \(Date(timeIntervalSince1970: $0 / 1000).formatted())" } ?? report.names.full)
     }
 
     private func limitRow(_ limit: Limit, key: String, tint: Color, now: Date) -> some View {

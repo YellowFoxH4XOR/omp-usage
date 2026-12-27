@@ -17,23 +17,45 @@ private final class Presenter: NSObject, UNUserNotificationCenterDelegate {
         -> UNNotificationPresentationOptions { [.banner, .list] }
 }
 
+/// Alert progress for one limit within its current usage window.
+struct AlertState: Codable, Equatable {
+    static let thresholds = [80, 90, 100]
+
+    var level = 0       // highest threshold reached in the current window
+    var alerted = 0     // highest threshold already notified
+    var resets: Double? // window reset time (ms since epoch) when last seen
+
+    /// Records a new reading. Returns the threshold to notify, if any, and whether an exhausted limit reset.
+    /// `notify` is false while usage alerts are off or not permitted, so nothing is marked as delivered.
+    mutating func advance(fraction: Double, exhausted: Bool, resets next: Double?, now: Date, notify: Bool)
+        -> (usage: Int?, reset: Bool) {
+        let level = exhausted ? 100 : Self.thresholds.last { fraction * 100 >= Double($0) - 1e-9 } ?? 0
+        let due = resets.map { now.timeIntervalSince1970 * 1000 >= $0 } ?? false
+        // A rolling window's reset time creeps forward between refreshes; a new window jumps.
+        let moved = resets.flatMap { old in next.map { $0 > old + 900_000 } } ?? false
+        // Small drops around a threshold are not a new window. A large one is, even when the
+        // provider keeps the same reset time (an early or manual reset).
+        let renewed = (due && moved) || (level < self.level && (due || moved || fraction < 0.5))
+        let reset = renewed && self.level == 100 && level < 100
+        if renewed { self = AlertState() }
+        if let next { resets = next }
+        self.level = max(self.level, level)
+        guard notify, level > alerted else { return (nil, reset) }
+        alerted = level
+        return (level, reset)
+    }
+}
+
 /// Posts opt-in notifications when a limit crosses 80/90/100% and when an exhausted limit resets.
 /// Each threshold is delivered once per usage window; progress persists across launches.
 @MainActor
 final class UsageAlerts {
-    private struct State: Codable {
-        var level = 0       // highest threshold reached in the current window
-        var alerted = 0     // highest threshold already notified
-        var resets: Double? // window reset time (ms since epoch) when last seen
-    }
-
-    private static let thresholds = [80, 90, 100]
     private let presenter = Presenter()
-    private var states: [String: State]
+    private var states: [String: AlertState]
 
     init() {
         let saved = UserDefaults.standard.data(forKey: AlertKey.state)
-        states = saved.flatMap { try? JSONDecoder().decode([String: State].self, from: $0) } ?? [:]
+        states = saved.flatMap { try? JSONDecoder().decode([String: AlertState].self, from: $0) } ?? [:]
         if notificationsSupported { UNUserNotificationCenter.current().delegate = presenter }
     }
 
@@ -42,47 +64,32 @@ final class UsageAlerts {
         return (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
     }
 
-    func update(_ snapshot: Snapshot) {
-        let defaults = UserDefaults.standard
-        let usageOn = defaults.bool(forKey: AlertKey.usage)
-        let resetOn = defaults.bool(forKey: AlertKey.reset)
+    func update(_ snapshot: Snapshot) async {
         guard notificationsSupported else { return }
-        var changed = false
+        let allowed = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .authorized
+        let defaults = UserDefaults.standard
+        let usageOn = allowed && defaults.bool(forKey: AlertKey.usage)
+        let resetOn = allowed && defaults.bool(forKey: AlertKey.reset)
+        let previous = states
 
         for report in snapshot.reports {
             for limit in report.limits {
                 guard let fraction = limit.amount.fraction else { continue }
                 let key = report.key(for: limit)
-                let level = Self.thresholds.last { fraction * 100 >= Double($0) - 1e-9 } ?? 0
-                let resets = limit.window?.resetsAt
-                var state = states[key] ?? State()
-
-                // A window rolled over when usage fell back to zero level, or the reset time moved
-                // forward and usage dropped. Ignore small drops inside a rolling window.
-                let advanced = state.resets.flatMap { old in resets.map { $0 > old + 60_000 } } ?? false
-                if state.level > 0, level < state.level, level == 0 || advanced {
-                    if state.level == 100, resetOn { notifyReset(report, limit) }
-                    state = State()
-                }
-                state.resets = resets
-                state.level = max(state.level, level)
-                if usageOn, level > state.alerted {
-                    notifyUsage(report, limit, key: key, level: level)
-                    state.alerted = level
-                }
-                if states[key].map({ $0.level != state.level || $0.alerted != state.alerted || $0.resets != state.resets }) ?? true {
-                    changed = true
-                }
-                states[key] = state
+                let due = states[key, default: AlertState()].advance(
+                    fraction: fraction, exhausted: limit.status == "exhausted", resets: limit.window?.resetsAt,
+                    now: Date(), notify: usageOn)
+                if due.reset, resetOn { notifyReset(report, limit) }
+                if let level = due.usage { notifyUsage(report, limit, key: key, level: level) }
             }
         }
-        if changed, let data = try? JSONEncoder().encode(states) {
+        if states != previous, let data = try? JSONEncoder().encode(states) {
             defaults.set(data, forKey: AlertKey.state)
         }
     }
 
     private func title(_ report: Report, _ limit: Limit) -> String {
-        [report.names.full, limit.interval, limit.label].filter { !$0.isEmpty }.joined(separator: " ")
+        "\(report.names.full) \(report.label(for: limit))"
     }
 
     private func notifyUsage(_ report: Report, _ limit: Limit, key: String, level: Int) {
@@ -105,10 +112,8 @@ final class UsageAlerts {
     }
 
     private func post(_ content: UNMutableNotificationContent, id: String) {
-        let center = UNUserNotificationCenter.current()
         Task {
-            guard await center.notificationSettings().authorizationStatus == .authorized else { return }
-            try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+            try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
     }
 }

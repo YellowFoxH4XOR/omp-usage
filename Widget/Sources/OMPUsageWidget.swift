@@ -13,8 +13,9 @@ struct UsageEntry: TimelineEntry {
 }
 
 struct UsageProvider: TimelineProvider {
-    /// Data older than this is shown as stale rather than presented as current.
     static let refresh: TimeInterval = 15 * 60
+    /// Data older than this is shown as stale rather than presented as current.
+    static let stale: TimeInterval = refresh * 2
 
     func placeholder(in context: Context) -> UsageEntry {
         UsageEntry(date: .now, content: .payload(.sample))
@@ -26,7 +27,13 @@ struct UsageProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<UsageEntry>) -> Void) {
         let entry = Self.load()
-        completion(Timeline(entries: [entry], policy: .after(entry.date.addingTimeInterval(Self.refresh))))
+        // Views are rendered ahead of time, so redraw when a countdown ends or the data goes stale.
+        var dates: Set<Date> = []
+        if case .payload(let payload) = entry.content {
+            dates = Set(payload.entries.compactMap(\.reset) + [payload.updated.addingTimeInterval(Self.stale)])
+        }
+        let later = dates.filter { $0 > entry.date }.sorted().map { UsageEntry(date: $0, content: entry.content) }
+        completion(Timeline(entries: [entry] + later, policy: .after(entry.date.addingTimeInterval(Self.refresh))))
     }
 
     static func load() -> UsageEntry {
@@ -59,8 +66,8 @@ extension WidgetPayload {
 
 private func usageColor(_ fraction: Double?) -> Color {
     switch fraction ?? 0 {
-    case 0.9...: return .red
-    case 0.75...: return .orange
+    case 0.95...: return .red
+    case 0.8...: return .orange
     default: return .indigo
     }
 }
@@ -75,13 +82,16 @@ private extension WidgetPayload {
     }
 
     var caption: String { remaining ? "left" : "used" }
+
+    func isStale(at now: Date) -> Bool { now.timeIntervalSince(updated) >= UsageProvider.stale }
 }
 
 private struct Resets: View {
     let reset: Date?
+    let now: Date
     var body: some View {
-        if let reset, reset > .now {
-            Text("Resets in ") + Text(reset, style: .relative)
+        if let reset {
+            if reset > now { Text("Resets in ") + Text(reset, style: .relative) } else { Text("Reset due") }
         } else {
             Text("")
         }
@@ -104,6 +114,7 @@ private struct Bar: View {
 private struct Row: View {
     let payload: WidgetPayload
     let entry: WidgetPayload.Entry
+    let now: Date
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -116,7 +127,7 @@ private struct Row: View {
             }
             Bar(value: payload.shown(entry), color: usageColor(entry.used))
             if entry.reset != nil {
-                Resets(reset: entry.reset).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Resets(reset: entry.reset, now: now).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
         }
     }
@@ -125,6 +136,9 @@ private struct Row: View {
 private struct Primary: View {
     let payload: WidgetPayload
     let entry: WidgetPayload.Entry
+    let now: Date
+    /// Replaces the countdown when the data is old, for layouts with no room for a separate line.
+    var warnsWhenStale = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -139,19 +153,24 @@ private struct Primary: View {
                 .minimumScaleFactor(0.6).lineLimit(1)
             Text("\(entry.label) \(payload.caption)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Bar(value: payload.shown(entry), color: usageColor(entry.used))
-            Resets(reset: entry.reset).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            if warnsWhenStale, payload.isStale(at: now) {
+                Freshness(payload: payload, now: now)
+            } else {
+                Resets(reset: entry.reset, now: now).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
         }
     }
 }
 
-private struct Stale: View {
-    let updated: Date
+private struct Freshness: View {
+    let payload: WidgetPayload
+    let now: Date
     var body: some View {
-        if -updated.timeIntervalSinceNow > UsageProvider.refresh * 2 {
-            Label("Updated \(updated, style: .relative) ago", systemImage: "clock.badge.exclamationmark")
+        if payload.isStale(at: now) {
+            Label("Updated \(payload.updated, style: .relative) ago", systemImage: "clock.badge.exclamationmark")
                 .font(.caption2).foregroundStyle(.orange).lineLimit(1)
         } else {
-            Text("Updated \(updated, style: .time)").font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+            Text("Updated \(payload.updated, style: .time)").font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
         }
     }
 }
@@ -178,16 +197,16 @@ struct UsageWidgetView: View {
         let entries = payload.entries
         switch family {
         case .systemSmall:
-            Primary(payload: payload, entry: entries[0])
+            Primary(payload: payload, entry: entries[0], now: entry.date, warnsWhenStale: true)
         case .systemMedium:
             HStack(alignment: .top, spacing: 14) {
-                Primary(payload: payload, entry: entries[0]).frame(maxWidth: 130)
+                Primary(payload: payload, entry: entries[0], now: entry.date).frame(maxWidth: 130)
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(entries.dropFirst().prefix(3).enumerated()), id: \.offset) { _, item in
-                        Row(payload: payload, entry: item)
+                        Row(payload: payload, entry: item, now: entry.date)
                     }
                     Spacer(minLength: 0)
-                    Stale(updated: payload.updated)
+                    Freshness(payload: payload, now: entry.date)
                 }
             }
         default:
@@ -195,10 +214,10 @@ struct UsageWidgetView: View {
                 HStack {
                     Text("OMP Usage").font(.headline)
                     Spacer()
-                    Stale(updated: payload.updated)
+                    Freshness(payload: payload, now: entry.date)
                 }
                 ForEach(Array(entries.prefix(6).enumerated()), id: \.offset) { _, item in
-                    Row(payload: payload, entry: item)
+                    Row(payload: payload, entry: item, now: entry.date)
                 }
                 Spacer(minLength: 0)
             }
