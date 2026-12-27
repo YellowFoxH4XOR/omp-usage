@@ -9,7 +9,7 @@ build: .build/AppIcon.icns
 	xcrun swift build -c release $(ARCHS)
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	cp Info.plist "$(APP)/Contents/Info.plist"
-	cp .build/AppIcon.icns "$(APP)/Contents/Resources/"
+	cp .build/AppIcon.icns Assets/ProviderIcons-LICENSE.txt "$(APP)/Contents/Resources/"
 	cp "$$(xcrun swift build -c release $(ARCHS) --show-bin-path)/OMPUsage" "$(APP)/Contents/MacOS/OMPUsage"
 	xcrun strip -S -x "$(APP)/Contents/MacOS/OMPUsage"
 	bash Widget/build.sh "$(APP)"

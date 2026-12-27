@@ -246,14 +246,16 @@ struct NotchSide {
     static let iconWidth: CGFloat = 16
     static let gap: CGFloat = 4
 
-    var icon: String?
+    var provider: String?
+    var symbol: String?
     var tint = Color.white
     var text = ""
     var color = Color.white
 
     var width: CGFloat {
+        let icon = provider != nil || symbol != nil
         let label = text.isEmpty ? 0 : (text as NSString).size(withAttributes: [.font: Self.font]).width
-        return label + (icon == nil ? 0 : Self.iconWidth) + (icon == nil || text.isEmpty ? 0 : Self.gap)
+        return label + (icon ? Self.iconWidth : 0) + (icon && !text.isEmpty ? Self.gap : 0)
     }
 }
 
@@ -269,14 +271,10 @@ extension UsageStore {
     /// One limit puts its icon left and figure right. With several pins, the first two take a side each.
     var notchSides: (left: NotchSide, right: NotchSide) {
         let shown = selections.prefix(2)
-        func icon(_ report: Report) -> NotchSide {
-            let style = providerStyle(report.provider)
-            return NotchSide(icon: style.icon, tint: style.tint)
-        }
         var left: NotchSide, right: NotchSide
         if let (report, limit) = shown.first {
-            left = icon(report)
-            right = shown.count > 1 ? icon(shown[1].0) : NotchSide()
+            left = NotchSide(provider: report.provider)
+            right = shown.count > 1 ? NotchSide(provider: shown[1].0.provider) : NotchSide()
             let figure = limit.compactPercent(remaining: remaining), color = limit.severity ?? .white
             if shown.count > 1 {
                 (left.text, left.color) = (figure, color)
@@ -285,10 +283,10 @@ extension UsageStore {
                 (right.text, right.color) = (figure, color)
             }
         } else {
-            left = NotchSide(icon: "gauge.with.dots.needle.67percent")
+            left = NotchSide(symbol: "gauge.with.dots.needle.67percent")
             right = NotchSide(text: "–")
         }
-        if error != nil { (left.icon, left.tint) = ("exclamationmark.triangle.fill", .orange) }
+        if error != nil { (left.provider, left.symbol, left.tint) = (nil, "exclamationmark.triangle.fill", .orange) }
         return (left, right)
     }
 
@@ -384,8 +382,10 @@ struct NotchView: View {
 
     private func side(_ side: NotchSide) -> some View {
         HStack(spacing: NotchSide.gap) {
-            if let icon = side.icon {
-                Image(systemName: icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(side.tint)
+            if let provider = side.provider {
+                ProviderIcon(provider: provider, size: 14).frame(width: NotchSide.iconWidth)
+            } else if let symbol = side.symbol {
+                Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(side.tint)
                     .frame(width: NotchSide.iconWidth)
             }
             if !side.text.isEmpty { Text(side.text).font(Font(NotchSide.font)).foregroundStyle(side.color) }
@@ -403,11 +403,11 @@ struct NotchView: View {
                     .font(.system(size: 12)).foregroundStyle(store.error == nil ? Color.secondary : Color.orange)
                     .lineLimit(1).minimumScaleFactor(0.8).frame(height: CompactRow.height)
             }
-        }.padding(.horizontal, 20).padding(.top, 4)
+        }.padding(.horizontal, 17).padding(.top, 4)
     }
 }
 
-/// One limit on a single line: name, bar, time to reset, percentage.
+/// One limit on a single line: provider icon, name, bar, time to reset, percentage.
 struct CompactRow: View {
     static let height: CGFloat = 22
     static let groupGap: CGFloat = 6
@@ -442,10 +442,12 @@ struct CompactRow: View {
 
     var body: some View {
         let shown = limit.amount.fraction.map { min(1, max(0, remaining ? 1 - $0 : $0)) }
+        let bar: CGFloat = remaining ? 40 : 56
         HStack(spacing: 8) {
+            ProviderIcon(provider: report.provider, size: 14)
             Text(name).foregroundStyle(.white).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            Capsule().fill(.white.opacity(0.18)).frame(width: 56, height: 4).overlay(alignment: .leading) {
-                Capsule().fill(limit.severity ?? providerStyle(report.provider).tint).frame(width: 56 * (shown ?? 0), height: 4)
+            Capsule().fill(.white.opacity(0.18)).frame(width: bar, height: 4).overlay(alignment: .leading) {
+                Capsule().fill(limit.severity ?? providerTint(report.provider)).frame(width: bar * (shown ?? 0), height: 4)
             }
             Text(resets).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                 .frame(width: 50, alignment: .trailing)

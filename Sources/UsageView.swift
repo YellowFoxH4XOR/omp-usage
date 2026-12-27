@@ -27,16 +27,6 @@ extension Limit {
     }
 }
 
-func providerStyle(_ id: String) -> (icon: String, tint: Color) {
-    switch id {
-    case "anthropic": ("sun.max.fill", Color(red: 0.82, green: 0.4, blue: 0.24))
-    case "github-copilot": ("eyeglasses", .purple)
-    case "opencode-go": ("terminal.fill", .blue)
-    case "openai-codex": ("chevron.left.forwardslash.chevron.right", .teal)
-    default: ("cpu", .indigo)
-    }
-}
-
 func countdown(_ reset: Date, _ now: Date) -> String {
     let minutes = Int(ceil(reset.timeIntervalSince(now) / 60))
     if minutes <= 0 { return "Reset due" }
@@ -216,7 +206,7 @@ struct UsageView: View {
                 HStack(spacing: 6) {
                     chip("All", tint: accent, selected: active.isEmpty) { store.filter = "" }
                     ForEach(providers, id: \.provider) { report in
-                        let tint = providerStyle(report.provider).tint
+                        let tint = providerTint(report.provider)
                         chip(report.names.short, tint: tint, selected: active == report.provider) {
                             store.filter = report.provider
                         }
@@ -265,11 +255,11 @@ struct UsageView: View {
     }
 
     private func account(_ report: Report, index: Int, now: Date) -> some View {
-        let style = providerStyle(report.provider)
+        let tint = providerTint(report.provider)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
-                Image(systemName: style.icon).foregroundStyle(style.tint)
-                    .frame(width: 22, height: 22).background(style.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                ProviderIcon(provider: report.provider, size: 14)
+                    .frame(width: 22, height: 22).background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
                 Text(report.names.full).font(.headline).fixedSize()
                     .help(report.fetchedAt.map { "Reported \(Date(timeIntervalSince1970: $0 / 1000).formatted())" } ?? report.names.full)
                 if let plan = report.plan, !plan.isEmpty, plan != report.names.full {
@@ -286,7 +276,7 @@ struct UsageView: View {
             if report.limits.isEmpty { Text("No limits reported").foregroundStyle(.secondary) }
             ForEach(report.limits) { limit in
                 let key = report.key(for: limit)
-                limitRow(limit, key: key, tint: style.tint, now: now)
+                limitRow(limit, key: key, tint: tint, now: now)
             }
             if let resets = report.resetCredits, let count = resets.availableCount, count > 0 {
                 HStack(spacing: 4) {

@@ -40,4 +40,4 @@ make run    # Build, install in ~/Applications and launch
 make dmg    # Package .build/OMP-Usage.dmg
 ```
 
-Quit any running copy before replacing it. There are no third-party Swift dependencies.
+Quit any running copy before replacing it. There are no third-party Swift dependencies. Provider logos come from [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT) and belong to their owners.

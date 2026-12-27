@@ -309,16 +309,6 @@ private func windowSeconds(_ limit: Limit) -> TimeInterval? {
     return nil
 }
 
-private func providerTint(_ provider: String) -> Color {
-    switch provider {
-    case "anthropic": Color(red: 0.82, green: 0.4, blue: 0.24)
-    case "github-copilot": .purple
-    case "opencode-go": .blue
-    case "openai-codex": .teal
-    default: .indigo
-    }
-}
-
 private func buildTracks(_ snapshot: Snapshot, entries: [HistoryEntry]) -> [Track] {
     let reports = snapshot.reports
     let matched = matchHistory(reports, entries)
