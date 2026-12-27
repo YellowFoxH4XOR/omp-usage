@@ -44,6 +44,12 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
 
+    /// Opening the app again shows it. With nothing in the Dock, and maybe nothing in the menu bar, that is how to find it.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if notch.isShown { notch.open() } else if !popover.isShown { toggle() }
+        return false
+    }
+
     @objc private func tick() {
         store.refresh(ifOlderThan: popover.isShown || notch.isOpen ? min(store.interval, 60) : store.interval)
     }
@@ -105,6 +111,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         tooltips.dismiss()
+        notch.close()
         store.insights = false
         store.refresh(ifOlderThan: 30)
         let controller = NSHostingController(rootView: UsageView(store: store))

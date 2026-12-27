@@ -112,6 +112,41 @@ private func decode(_ json: String) throws -> Snapshot {
     }
 }
 
+@Suite struct NotchTests {
+    /// Feeds one pointer reading per tick and returns what each tick decided.
+    private func hover(shown: Bool, _ inside: [Bool]) -> [Hover.Change?] {
+        var hover = Hover()
+        return inside.map { hover.tick(shown: shown, inside: $0) }
+    }
+
+    @Test func passingThroughTheNotchOpensNothing() {
+        let changes = hover(shown: false, Array(repeating: true, count: Hover.dwell - 1) + [false])
+        #expect(!changes.contains(.open))
+        #expect(changes.last == .stop)
+    }
+
+    @Test func restingOnTheNotchOpensThePeek() {
+        #expect(hover(shown: false, Array(repeating: true, count: Hover.dwell)).last == .open)
+    }
+
+    @Test func brieflyLeavingThePeekKeepsItOpen() {
+        let away = Array(repeating: false, count: Hover.grace - 1)
+        #expect(hover(shown: true, away + [true] + away).allSatisfy { $0 == nil })
+        #expect(hover(shown: true, away + [false]).last == .close)
+    }
+
+    @Test func mostUsedRanksByUsageAndSkipsLimitsWithoutAFigure() throws {
+        let snapshot = try decode("""
+        {"reports":[
+          {"provider":"anthropic","limits":[{"id":"a","label":"A","amount":{"usedFraction":0.2}},{"id":"b","label":"B","amount":{}}]},
+          {"provider":"openai-codex","limits":[{"id":"c","label":"C","amount":{"usedFraction":0.9}},
+            {"id":"d","label":"D","amount":{"usedFraction":0.5}},{"id":"e","label":"E","amount":{"usedFraction":0.1}}]}]}
+        """)
+        #expect(snapshot.mostUsed(3).map(\.limit.id) == ["c", "d", "a"])
+        #expect(snapshot.mostUsed(3).map(\.index) == [1, 1, 0])
+    }
+}
+
 @Suite(.serialized) struct ProcessTests {
     /// Runs a stand-in `omp` found first on PATH.
     private func run(_ script: String, timeout: TimeInterval) throws -> (result: Result<Data, OMP.Failure>, seconds: Double) {

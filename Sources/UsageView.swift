@@ -37,8 +37,8 @@ func countdown(_ reset: Date, _ now: Date) -> String {
 
 struct UsageView: View {
     @ObservedObject var store: UsageStore
-    /// Size of the camera housing when shown around it, or nil in the popover.
-    var notch: CGSize?
+    /// The sheet below the notch: one line per limit, and a toolbar in place of the header and footer.
+    var compact = false
     @AppStorage("showAccounts") private var showAccounts = false
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
@@ -46,17 +46,20 @@ struct UsageView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            if compact { Color.clear.frame(height: Sheet.top) } else { header }
             if let snapshot = store.snapshot, !snapshot.reports.isEmpty {
                 if let error = store.error {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout).foregroundStyle(.orange).padding(.bottom, 8)
+                    Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        .font(compact ? .caption : .callout).lineLimit(compact ? 2 : nil)
+                        .frame(maxWidth: compact ? .infinity : nil, alignment: .leading)
+                        .padding(.horizontal, compact ? Sheet.inset : 0)
+                        .frame(height: compact ? Sheet.note : nil).padding(.bottom, compact ? 0 : 8)
                 }
                 if store.insights, let checked = store.checked {
                     InsightsView(model: store.insightsModel, snapshot: snapshot, checked: checked)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if notch != nil {
-                    compact(snapshot)
+                } else if compact {
+                    compactList(snapshot)
                 } else {
                     filters(snapshot)
                     TimelineView(.periodic(from: .now, by: 30)) { clock in
@@ -70,52 +73,53 @@ struct UsageView: View {
                     }
                 }
             } else {
-                VStack(spacing: 10) {
+                VStack(spacing: compact ? 6 : 10) {
                     if store.refreshing && store.error == nil {
                         ProgressView().controlSize(.small)
-                    } else {
+                    } else if !compact {
                         Image(systemName: store.missing ? "terminal" : "chart.bar.xaxis")
                             .font(.system(size: 28)).foregroundStyle(.secondary)
                     }
                     Text(store.error ?? (store.refreshing ? "Checking usage…" : "No usage reported"))
-                        .font(.headline).multilineTextAlignment(.center)
+                        .font(compact ? .callout : .headline).multilineTextAlignment(.center)
                 }.padding(.horizontal).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if notch == nil { footer }
+            if compact { toolbar } else { footer }
         }
         .buttonStyle(.plain)
-        .background(notch == nil ? Color(nsColor: .windowBackgroundColor) : .clear)
+        .background(compact ? .clear : Color(nsColor: .windowBackgroundColor))
         .alert("Launch at Login", isPresented: Binding(get: { loginError != nil }, set: { if !$0 { loginError = nil } })) {
             Button("OK") { loginError = nil }
         } message: { Text(loginError ?? "") }
     }
 
-    @ViewBuilder private var header: some View {
-        if let notch {
-            // Only the space on either side of the housing is visible.
-            HStack(spacing: 0) {
-                refreshButton(20).frame(maxWidth: .infinity, alignment: .leading)
-                Color.clear.frame(width: notch.width)
-                HStack(spacing: 6) {
-                    insightsButton(20)
-                    settings(20)
-                }.frame(maxWidth: .infinity, alignment: .trailing)
-            }.padding(.horizontal, 10).frame(height: notch.height).padding(.bottom, 6)
-        } else {
-            HStack(spacing: 9) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 42, height: 42)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("OMP Usage").font(.system(size: 16, weight: .semibold))
-                    if let checked = store.checked {
-                        Text("Checked \(checked, style: .time) · Auto-refresh").font(.caption).foregroundStyle(.secondary)
-                    }
+    private var header: some View {
+        HStack(spacing: 9) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 42, height: 42)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("OMP Usage").font(.system(size: 16, weight: .semibold))
+                if let checked = store.checked {
+                    Text("Checked \(checked, style: .time) · Auto-refresh").font(.caption).foregroundStyle(.secondary)
                 }
-                Spacer()
-                insightsButton(28)
-                refreshButton(28)
-                settings(28)
-            }.padding(.leading, 10).padding(.trailing, 16).frame(height: 64)
-        }
+            }
+            Spacer()
+            insightsButton(28)
+            refreshButton(28)
+            settings(28)
+        }.padding(.leading, 10).padding(.trailing, 16).frame(height: 64)
+    }
+
+    /// The sheet's controls sit below the limits, which stay right under the notch.
+    private var toolbar: some View {
+        HStack(spacing: 6) {
+            if let checked = store.checked {
+                Text("Checked \(checked, style: .time)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            insightsButton(20)
+            refreshButton(20)
+            settings(20)
+        }.padding(.horizontal, Sheet.inset).frame(height: Sheet.toolbar)
     }
 
     private func insightsButton(_ size: CGFloat) -> some View {
@@ -138,11 +142,6 @@ struct UsageView: View {
 
     private func settings(_ size: CGFloat) -> some View {
         Menu {
-            if notch != nil {
-                if let checked = store.checked { Text("Checked \(checked, style: .time)") }
-                if !store.pins.isEmpty { Button("Unpin All") { store.clearPins() } }
-                Divider()
-            }
             Picker("Show Usage As", selection: $store.remaining) {
                 Text("Used").tag(false)
                 Text("Remaining").tag(true)
@@ -158,44 +157,48 @@ struct UsageView: View {
                 Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
             }
             Divider()
-            Button("About OMP Usage") { NSApp.orderFrontStandardAboutPanel(nil) }
-            if notch != nil { Button("Quit OMP Usage") { NSApp.terminate(nil) }.keyboardShortcut("q") }
+            Button("About OMP Usage") {
+                // The app has no Dock icon and is rarely active, so the panel would open behind other windows.
+                NSApp.activate()
+                NSApp.orderFrontStandardAboutPanel(nil)
+            }
+            if compact { Button("Quit OMP Usage") { NSApp.terminate(nil) }.keyboardShortcut("q") }
         } label: {
             Image(systemName: "ellipsis").frame(width: size, height: size).background(.quaternary, in: Circle())
         }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Settings")
     }
 
     /// Every limit on its own line, grouped by account.
-    private func compact(_ snapshot: Snapshot) -> some View {
-        TimelineView(.periodic(from: .now, by: 30)) { clock in
+    private func compactList(_ snapshot: Snapshot) -> some View {
+        let accounts = Array(snapshot.reports.enumerated()).filter { !$0.element.limits.isEmpty }
+        return TimelineView(.periodic(from: .now, by: 30)) { clock in
             ScrollView {
-                VStack(spacing: CompactRow.groupGap) {
-                    ForEach(Array(snapshot.reports.enumerated()).filter { !$0.element.limits.isEmpty }, id: \.offset) { index, report in
+                VStack(spacing: Sheet.groupGap) {
+                    ForEach(accounts, id: \.offset) { index, report in
                         VStack(spacing: 0) {
                             ForEach(report.limits) { limit in
-                                HStack(spacing: 4) {
-                                    CompactRow(report: report, limit: limit, ordinal: snapshot.ordinal(at: index),
-                                               remaining: store.remaining, now: clock.date)
-                                    pinButton(limit, key: report.key(for: limit), size: 10)
-                                }
+                                CompactRow(report: report, limit: limit, ordinal: snapshot.ordinal(at: index),
+                                           remaining: store.remaining, now: clock.date)
                             }
                         }
                     }
-                }.padding(.leading, 12).padding(.trailing, 6)
+                    if accounts.isEmpty {
+                        Text("No limits reported").font(.callout).foregroundStyle(.secondary).frame(height: Sheet.empty)
+                    }
+                }.padding(.horizontal, Sheet.inset)
             }.scrollBounceBehavior(.basedOnSize)
         }
     }
 
-    private func pinButton(_ limit: Limit, key: String, size: CGFloat) -> some View {
+    private func pinButton(_ limit: Limit, key: String) -> some View {
         let pinned = store.isPinned(key)
         let blocked = !pinned && !store.canAddPin
         return Button { store.togglePin(key) } label: {
-            Image(systemName: pinned ? "pin.fill" : "pin").font(.system(size: size))
+            Image(systemName: pinned ? "pin.fill" : "pin").font(.system(size: 12))
                 .foregroundStyle(pinned ? accent : Color.secondary)
                 .frame(width: 20, height: 22).contentShape(Rectangle())
         }.disabled(blocked || limit.amount.fraction == nil).opacity(limit.amount.fraction == nil ? 0 : 1)
-        .help(pinned ? "Unpin" : blocked ? "Up to \(UsageStore.maxPins) limits can be pinned"
-              : "Show \(limit.label) in the \(notch == nil ? "menu bar" : "notch")")
+        .help(pinned ? "Unpin" : blocked ? "Up to \(UsageStore.maxPins) limits can be pinned" : "Show \(limit.label) in the menu bar")
     }
 
     @ViewBuilder private func filters(_ snapshot: Snapshot) -> some View {
@@ -323,7 +326,7 @@ struct UsageView: View {
                 }
             }
             if used != nil {
-                pinButton(limit, key: key, size: 12)
+                pinButton(limit, key: key)
             }
         }.padding(.vertical, 4)
     }
